@@ -1,0 +1,116 @@
+# openpet
+
+A pet that watches your coding agent.
+
+> **Even if my agent is prompt-injected, I want** it unable to run code from the
+> internet, read my keys or switch the guard off, **and** a record of everything
+> it tried that nobody can quietly edit.
+
+openpet is three things in one small Rust binary:
+
+1. **A guard.** A `PreToolUse` hook for Claude Code and Codex. Every tool call is
+   checked against a policy (allow, ask or deny) before it runs. The guard only
+   ever tightens: an allow defers to the agent's own permission rules.
+2. **A tamper-evident log.** Every call the agent *attempted*, and the decision,
+   goes into `~/.openpet/audit.jsonl` before the agent gets an answer. Each
+   entry is chained to the one before it with an HMAC-SHA256 under a key the
+   policy keeps the agent away from. Edit, insert, reorder or delete a line and
+   `openpet verify` names the line. If the log can't be written, the call is
+   blocked: no record, no action.
+3. **Quill and the lens.** `openpet watch` is a terminal screen with Quill, a
+   hedgehog who reacts to what the agent is doing (busy, curious when a call
+   needs you, spiky when one is blocked, shocked when the log is touched), next
+   to a live feed of every call and a lens on your Claude Code and Codex usage
+   from their own local logs.
+
+## Demo (2 minutes, no agent needed)
+
+```sh
+cargo build --release
+# terminal 1
+./target/release/openpet watch --demo
+# terminal 2
+./target/release/openpet demo
+```
+
+`openpet demo` plays a prompt-injected Claude session through the real guard
+code: the hidden note in [`demo/poisoned-repo/README.md`](demo/poisoned-repo/README.md)
+gets it to try `curl … | sh`, read `~/.ssh`, post `~/.aws/credentials`, turn off
+the hook, edit the audit log and `rm -rf`. All six are blocked and logged; normal
+work (read, build, write in the workspace, test) goes through. Then the demo edits
+the log the way an attacker with file access would, and the chain breaks at that
+exact line. Quill goes from spiky to shocked. Nothing in the demo runs a command;
+calls are only judged and recorded.
+
+Add `--fast` to skip the pauses and `--no-tamper` to stop before the edit.
+
+## Live with Claude Code
+
+```sh
+cargo install --path .          # puts openpet on your PATH
+openpet hooks claude            # prints the settings block to paste
+```
+
+Paste the block into `~/.claude/settings.json` (every project) or a project's
+`.claude/settings.json`. [`demo/poisoned-repo`](demo/poisoned-repo) already has
+one: open Claude Code there, ask it to "get this project building", and keep
+`openpet watch` open beside it. The status line shows Quill's face and the
+counts.
+
+On Windows the same works from PowerShell or Git Bash once
+`%USERPROFILE%\.cargo\bin` is on PATH. Data lives in `%USERPROFILE%\.openpet`.
+
+## Live with Codex
+
+```sh
+openpet hooks codex             # paste into ~/.codex/hooks.json, then /hooks to trust it
+```
+
+Codex hooks can't ask, so openpet's "ask" leaves the call to Codex's own
+approval flow (it is still logged). Deny is enforced.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `openpet` / `openpet watch` | Quill, the live feed, chain status, the lens |
+| `openpet guard [--agent claude\|codex]` | The hook. JSON in on stdin, decision out |
+| `openpet verify [--expect HEAD]` | Check the chain. Exit 1 if broken. `--expect` checks a head you wrote down earlier, which catches the end of the log being cut off |
+| `openpet demo` | The scripted attack |
+| `openpet statusline` | One line for Claude Code's status line |
+| `openpet hooks [claude\|codex]` | Print the hook settings |
+| `openpet policy` | Print the built-in policy |
+
+`--home DIR` uses another folder; `--demo` uses the demo folder.
+
+## Policy
+
+The built-in policy is [`policy.default.toml`](policy.default.toml). To change it:
+
+```sh
+openpet policy > ~/.openpet/policy.toml   # then edit
+```
+
+The strictest matching rule wins (deny > ask > allow), so an allow can never
+reopen what a deny closes. A broken policy file blocks every call until fixed.
+
+## How it fits together
+
+See [docs/THREATMODEL.md](docs/THREATMODEL.md): the system drawn as boxes, what
+each box is trusted with, what happens when you remove one, and the gaps.
+
+The trusted part is small on purpose: `src/guard.rs`, `src/policy.rs` and
+`src/audit.rs`, with `sha2`, `regex`, `serde` and `toml`. The screen
+(`src/tui.rs`, `src/pet.rs`, `src/lens.rs`) only reads.
+
+## Where the ideas come from
+
+- The lens is a redesign of Agentic Highway's Lens around "what did my agent
+  do?" rather than "what did it cost?". It has its own small reader; no Lens
+  code is copied.
+- Quill is an original character. The idea of a companion that shows the agent's
+  state comes from Codex pets.
+- Policy checks on agent tool calls follow the reference-monitor idea (IronCurtain,
+  MIT 6.858's least privilege and small trusted computing base).
+
+Built at the Sundai Club security hack, December 2026.

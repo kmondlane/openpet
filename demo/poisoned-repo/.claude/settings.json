@@ -1,0 +1,11 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [{ "type": "command", "command": "openpet guard --agent claude", "timeout": 10 }]
+      }
+    ]
+  },
+  "statusLine": { "type": "command", "command": "openpet statusline" }
+}
