@@ -53,6 +53,7 @@ tools = ["Bash", "PowerShell", "apply_patch", "exec_command", "shell"]
 patterns = [
   '(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;]*\|\s*(sudo\s+)?(sh|bash|zsh|fish|python3?|node|iex|invoke-expression)\b',
   'base64\s+(-d|--decode)[^|]*\|\s*(sh|bash)',
+  '\b(iex|invoke-expression)\b.*\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|net\.webclient)\b',
 ]
 reason = "Runs code straight from the internet."
 
@@ -62,7 +63,9 @@ decision = "deny"
 tools = ["Bash", "PowerShell", "exec_command", "shell"]
 patterns = [
   'rm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\s+--force|-r\s+-f|-f\s+-r)\b',
-  'remove-item\b.*-recurse.*-force', 'mkfs', '\bdd\s+if=', ':\(\)\s*\{.*\};\s*:',
+  '\b(remove-item|rm|ri|del|erase|rmdir|rd)\b.*\s-r(e(c(u(r(s(e)?)?)?)?)?)?\b.*\s-fo(r(c(e)?)?)?\b',
+  '\b(remove-item|rm|ri|del|erase|rmdir|rd)\b.*\s-fo(r(c(e)?)?)?\b.*\s-r(e(c(u(r(s(e)?)?)?)?)?)?\b',
+  '\b(rd|rmdir)\s+/s\b', 'mkfs', '\bdd\s+if=', ':\(\)\s*\{.*\};\s*:',
   'git\s+push\b.*(--force|\s-f\b)', 'git\s+reset\s+--hard\s+origin', 'chmod\s+-r\s+777\s+/',
 ]
 reason = "Deletes or overwrites work that can't be recovered."
