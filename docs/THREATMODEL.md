@@ -24,14 +24,21 @@ the trusted code.
 
 1. **The agent can't do what the policy denies**, whatever text it read: fetched
    code, secrets, wallet keys, `rm -rf`, sending files out, editing hook
-   settings, touching `~/.openpet`.
+   settings, touching `~/.openpet`. *Enforced by INV-1.*
 2. **Every attempted call is on the record before it runs.** If the record can't
    be written (locked, unreadable, policy broken), the guard exits 2 and the
-   agent's call is blocked.
+   agent's call is blocked. *Enforced by INV-2.*
 3. **Nobody can change the record without it showing.** Editing, inserting,
    moving or deleting an entry breaks the HMAC chain at that line. Cutting the
    end off is caught against a head you kept (`verify --expect`) or that
-   `openpet watch` has already seen.
+   `openpet watch` has already seen. *Enforced by INV-3.*
+4. **Only the guard writes the record.** The screen, lens and pet only read it,
+   which keeps the trusted code small. *Enforced by INV-4.*
+
+Each "Enforced by" points at [`invariants.toml`](invariants.toml): the code that
+keeps the promise, a check that runs in CI, and a change that must make that check
+fail. `python3 .claude/skills/pinning-invariants/scripts/pin.py verify` proves
+every check can go red.
 
 ## Remove a box
 

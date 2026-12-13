@@ -14,3 +14,17 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo run --release -- demo --fast
+  promises:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Pinned invariants
+        run: |
+          base="${{ github.base_ref }}"
+          if [ -n "$base" ]; then
+            python3 -I .claude/skills/pinning-invariants/scripts/pin.py check --base "origin/$base" --summary "$GITHUB_STEP_SUMMARY"
+          else
+            python3 -I .claude/skills/pinning-invariants/scripts/pin.py check --summary "$GITHUB_STEP_SUMMARY"
+          fi

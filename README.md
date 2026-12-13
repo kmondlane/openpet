@@ -103,6 +103,20 @@ The trusted part is small on purpose: `src/guard.rs`, `src/policy.rs` and
 `src/audit.rs`, with `sha2`, `regex`, `serde` and `toml`. The screen
 (`src/tui.rs`, `src/pet.rs`, `src/lens.rs`) only reads.
 
+## Promises pinned to code
+
+The invariants in the threat model are pinned: each one names the code that keeps
+it, a check that runs on every pull request, and a change that must turn that
+check red. A PR that breaks a promise fails CI with the promise in plain words.
+
+```sh
+python3 .claude/skills/pinning-invariants/scripts/pin.py check    # do they hold?
+python3 .claude/skills/pinning-invariants/scripts/pin.py verify   # can each check fail?
+```
+
+The `pinning-invariants` skill in `.claude/skills/` writes these for any repo:
+it maps the code, asks you what must stay true, and writes `docs/invariants.toml`.
+
 ## Where the ideas come from
 
 - The lens is a redesign of Agentic Highway's Lens around "what did my agent

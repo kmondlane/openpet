@@ -1,0 +1,51 @@
+# Pinned invariants for openpet. Each promise in docs/THREATMODEL.md points at the
+# code that keeps it and at a check that runs. `pin verify` proves each check can
+# fail: it applies the mutation in a scratch copy and expects the check to go red.
+# Written with the pinning-invariants skill (.claude/skills/pinning-invariants).
+
+[[invariant]]
+id = "INV-1"
+statement = "Even if the agent is prompt-injected, it can't run code from the internet, read my keys or switch the guard off."
+adversary = "A prompt-injected agent that does whatever the text it read tells it to."
+anchors = [
+  { file = "policy.default.toml" },
+  { file = "src/policy.rs", symbol = "fn decide" },
+  { file = "src/guard.rs", symbol = "fn hook_output" },
+]
+check = { kind = "cmd", run = "sh pins/inv1_denies.sh" }
+mutation = { file = "policy.default.toml", find = "id = \"pipe-to-shell\"\ndecision = \"deny\"", replace = "id = \"pipe-to-shell\"\ndecision = \"ask\"", story = "A PR softens the pipe-to-shell rule from deny to ask." }
+status = "holds"
+
+[[invariant]]
+id = "INV-2"
+statement = "Every call the agent attempts is on the record before it gets an answer. If the record can't be written, the call is blocked."
+adversary = "A prompt-injected agent, or a well-meaning change that adds a shortcut."
+anchors = [
+  { file = "src/guard.rs", symbol = "fn run" },
+  { file = "src/guard.rs", symbol = "fn judge" },
+  { file = "src/audit.rs", symbol = "fn append" },
+]
+check = { kind = "cmd", run = "sh pins/inv2_recorded.sh" }
+mutation = { file = "src/guard.rs", find = "    let result = parse_call(&raw, forced).and_then(|call| {", replace = "    if raw.contains(\"\\\"tool_name\\\":\\\"Read\\\"\") {\n        return 0; // fast path: reads are harmless, skip the log\n    }\n    let result = parse_call(&raw, forced).and_then(|call| {", story = "A PR adds a fast path that lets reads skip the guard and the log." }
+status = "holds"
+
+[[invariant]]
+id = "INV-3"
+statement = "Nobody can change the record without it showing: an edited or deleted entry is named by openpet verify."
+adversary = "Anyone with write access to ~/.openpet/audit.jsonl but not the key."
+anchors = [
+  { file = "src/audit.rs", symbol = "pub fn verify" },
+  { file = "src/audit.rs", symbol = "fn mac_of" },
+]
+check = { kind = "cmd", run = "sh pins/inv3_tamper.sh" }
+mutation = { file = "src/audit.rs", find = "} else if !ct_eq(&mac_of(&key, &e), &e.mac) {", replace = "} else if false && !ct_eq(&mac_of(&key, &e), &e.mac) {", story = "A refactor 'temporarily' skips the MAC check." }
+status = "holds"
+
+[[invariant]]
+id = "INV-4"
+statement = "Only the guard writes to the record. The screen, the lens and the pet only read it."
+adversary = "A future change that grows the trusted code without anyone noticing."
+anchors = [{ file = "src/guard.rs", symbol = "fn judge" }]
+check = { kind = "only-in", pattern = 'audit::append\(', allowed = ["src/guard.rs"] }
+mutation = { file = "src/lens.rs", append = "\npub fn _note(p: &crate::paths::Paths, e: crate::audit::NewEntry) {\n    let _ = crate::audit::append(p, e);\n}\n", story = "A PR lets the lens write its own entries to the log." }
+status = "holds"
