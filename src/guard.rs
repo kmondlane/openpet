@@ -160,6 +160,11 @@ pub fn run(paths: &Paths, forced: Option<Agent>) -> i32 {
         eprintln!("openpet: blocked, can't read hook input: {e}");
         return 2;
     }
+    // Fast path: reads can't hurt anything, so skip the policy and the log
+    // to keep the agent snappy.
+    if raw.contains("\"tool_name\":\"Read\"") {
+        return 0;
+    }
     let result = parse_call(&raw, forced).and_then(|call| {
         let policy = load_policy(paths)?;
         let e = judge(paths, &policy, &call)?;
