@@ -1,6 +1,7 @@
 # Shared helpers for the pinned-invariant checks. Sourced, not run.
 set -eu
-cargo build -q
+# Exit 3 means "could not run": a build failure is never read as a broken promise.
+cargo build -q --locked || exit 3
 BIN="${CARGO_TARGET_DIR:-target}/debug/openpet"
 HOME_DIR="$(mktemp -d)"
 trap 'rm -rf "$HOME_DIR"' EXIT

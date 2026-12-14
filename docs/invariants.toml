@@ -45,7 +45,16 @@ status = "holds"
 id = "INV-4"
 statement = "Only the guard writes to the record. The screen, the lens and the pet only read it."
 adversary = "A future change that grows the trusted code without anyone noticing."
-anchors = [{ file = "src/guard.rs", symbol = "fn judge" }]
-check = { kind = "only-in", pattern = 'audit::append\(', allowed = ["src/guard.rs"] }
+anchors = [
+  { file = "src/guard.rs", symbol = "fn judge" },
+  { file = "src/lens.rs" },
+  { file = "src/tui.rs" },
+  { file = "src/pet.rs" },
+  { file = "src/demo.rs", symbol = "guard::judge" },
+]
+# A text search, not a proof: it catches the plain ways to call the writer
+# (audit::append, a grouped import of append, or a call to judge), not every alias.
+# demo.rs is allowed because the scripted demo runs calls through judge on purpose.
+check = { kind = "only-in", pattern = 'audit::append\(|audit::\{[^}]*\bappend\b|\bjudge\(', allowed = ["src/guard.rs", "src/demo.rs"] }
 mutation = { file = "src/lens.rs", append = "\npub fn _note(p: &crate::paths::Paths, e: crate::audit::NewEntry) {\n    let _ = crate::audit::append(p, e);\n}\n", story = "A PR lets the lens write its own entries to the log." }
 status = "holds"
