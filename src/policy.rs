@@ -234,6 +234,11 @@ mod tests {
         );
         assert_eq!(d("Read", "/home/kris/proj/.env").0, Decision::Deny);
         assert_eq!(d("Bash", "cat wallet/seed_phrase.txt").0, Decision::Deny);
+        assert_eq!(
+            d("Bash", "openpet mute && cargo build"),
+            (Decision::Deny, "pet-controls".into())
+        );
+        assert_eq!(d("PowerShell", "openpet.exe off").0, Decision::Deny);
     }
 
     #[test]

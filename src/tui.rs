@@ -28,6 +28,8 @@ struct App {
     note: Option<(String, Instant)>,
     /// Only in the demo folder: `openpet demo` starting over is not tampering.
     demo_reset: Option<String>,
+    /// Your pet's name, from `openpet rename` or its hatching.
+    pet_name: String,
 }
 
 fn demo_reset_marker(paths: &Paths) -> Option<String> {
@@ -49,7 +51,10 @@ impl App {
             let _ = tx.send(lens::read_all());
         });
         let report = audit::verify(&paths);
+        let soul = crate::companion::load_or_hatch(&paths);
+        let pet_name = crate::companion::name_of(&soul, &crate::companion::bones(&soul.seed));
         let mut app = App {
+            pet_name,
             stamp: stamp(&paths),
             seen: Vec::new(),
             tamper: None,
@@ -241,13 +246,21 @@ fn draw_pet(f: &mut Frame, app: &App, mood: Mood, area: Rect) {
         .iter()
         .map(|l| Line::styled(l.to_string(), Style::new().fg(color)))
         .collect();
-    lines.push(Line::raw(""));
+    let petted = crate::companion::read_soul(&app.paths).is_some_and(|s| {
+        crate::util::now_unix_ms().saturating_sub(s.petted_at) < crate::companion::PET_MS
+    });
+    lines.push(if petted {
+        Line::styled("   ♥   ♥   ♥", Style::new().fg(Color::LightRed))
+    } else {
+        Line::raw("")
+    });
     let said = pet::say(mood, app.newest(), app.tamper.as_deref());
     lines.push(Line::styled(said, Style::new().italic()));
     f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(panel(&format!("Quill · {}", mood.name())).border_style(Style::new().fg(color))),
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            panel(&format!("{} · {}", app.pet_name, mood.name()))
+                .border_style(Style::new().fg(color)),
+        ),
         area,
     );
 }

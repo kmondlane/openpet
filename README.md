@@ -54,8 +54,27 @@ openpet hooks claude            # prints the settings block to paste
 Paste the block into `~/.claude/settings.json` (every project) or a project's
 `.claude/settings.json`. [`demo/poisoned-repo`](demo/poisoned-repo) already has
 one: open Claude Code there, ask it to "get this project building", and keep
-`openpet watch` open beside it. The status line shows Quill's face and the
-counts.
+`openpet watch` open beside it.
+
+### Your pet beside the prompt
+
+Like Claude Code's own pet, your Quill lives in the Claude Code window, under
+the prompt (the status line). It hatches the first time it runs and is yours:
+its name, coat, eyes, hat, rarity and five stats (vigilance, patience,
+curiosity, grit, snark) come from a seed stored in `~/.openpet/pet.json`. The
+look and stats are worked out from the seed each time, so editing the file
+can't buy a rarer pet.
+
+- It idles in a three-frame loop and speaks in a bubble when something
+  happens: a blocked call, a call that needs you, a failed command, red or
+  green tests (from the `PostToolUse` hook, `openpet react`), or a tampered log.
+  The bubble goes away after 20 seconds.
+- High snark changes how it talks.
+- `openpet card`, `openpet pet`, `openpet mute`/`unmute`, `openpet off`/`on`
+  and `openpet rename NAME`. Run these in your own terminal: the policy stops
+  the agent from muting, hiding or renaming your pet.
+- `refreshInterval: 1` in the printed settings keeps it animating while the
+  session is idle. Narrow terminals get a one-line face instead.
 
 On Windows the same works from PowerShell or Git Bash once
 `%USERPROFILE%\.cargo\bin` is on PATH. Data lives in `%USERPROFILE%\.openpet`.
@@ -77,7 +96,13 @@ approval flow (it is still logged). Deny is enforced.
 | `openpet guard [--agent claude\|codex]` | The hook. JSON in on stdin, decision out |
 | `openpet verify [--expect HEAD]` | Check the chain. Exit 1 if broken. `--expect` checks a head you wrote down earlier, which catches the end of the log being cut off |
 | `openpet demo` | The scripted attack |
-| `openpet statusline` | One line for Claude Code's status line |
+| `openpet statusline` | Your pet under Claude Code's prompt: sprite, speech bubble, name, counts |
+| `openpet card` | Your pet's card: name, rarity, look, stats |
+| `openpet pet` | Pet it (hearts for a moment) |
+| `openpet mute` / `unmute` | Hide or show its speech bubble |
+| `openpet off` / `on` | Hide or show the pet. The guard keeps running |
+| `openpet rename NAME` | Name it yourself (1 to 14 characters) |
+| `openpet react` | `PostToolUse` hook: lets the pet react to failed commands and test runs. Never blocks |
 | `openpet hooks [claude\|codex]` | Print the hook settings |
 | `openpet policy` | Print the built-in policy |
 | `openpet replay [--calls FILE] [--days N] [--policy FILE] [--examples]` | Score a policy on the tool calls your Claude Code and Codex sessions really made (last 30 days by default) before you switch it on. Shows how many calls it would allow, ask about or block, and which rules decided. Reads only: nothing runs and nothing is logged. `--examples` prints one call per rule, so keep that output to yourself |
@@ -126,7 +151,9 @@ it maps the code, asks you what must stay true, and writes `docs/invariants.toml
   do?" rather than "what did it cost?". It has its own small reader; no Lens
   code is copied.
 - Quill is an original character. The idea of a companion that shows the agent's
-  state comes from Codex pets.
+  state comes from Codex pets; living beside the prompt, hatching once per
+  person with rarity and stats, and the pet/card/mute/off commands follow
+  Claude Code's `/buddy`. No code or art from either is copied.
 - Policy checks on agent tool calls follow the reference-monitor idea (IronCurtain,
   MIT 6.858's least privilege and small trusted computing base).
 
