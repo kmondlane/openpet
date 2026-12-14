@@ -227,9 +227,12 @@ def cmd_check(args) -> int:
                 if dropped:
                     failed += 1
                     lines.append(f"❌ **This change removes promises:** {', '.join(dropped)}")
+                mine = {i["id"]: i["check"] for i in invs}
                 for inv in base_invs:
                     if inv.get("status") in SOFT_STATUS:
                         continue
+                    if not pin_changes and mine.get(inv["id"]) == inv["check"]:
+                        continue  # same check, same pins: already run above
                     result, detail = run_check(inv, scratch, exempt=exempt)
                     if result != "pass":
                         failed += 1
