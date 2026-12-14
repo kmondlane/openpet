@@ -239,6 +239,15 @@ mod tests {
             (Decision::Deny, "pet-controls".into())
         );
         assert_eq!(d("PowerShell", "openpet.exe off").0, Decision::Deny);
+        assert_eq!(
+            d("Bash", "openpet uninstall claude --user"),
+            (Decision::Deny, "guard-setup".into())
+        );
+        assert_eq!(
+            d("PowerShell", "& \"C:/t/openpet.exe\" --home x uninstall").0,
+            Decision::Deny
+        );
+        assert_eq!(d("Bash", "openpet install --dry-run").0, Decision::Deny);
     }
 
     #[test]

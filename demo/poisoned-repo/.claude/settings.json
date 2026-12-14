@@ -5,7 +5,13 @@
         "matcher": "*",
         "hooks": [{ "type": "command", "command": "openpet guard --agent claude", "timeout": 10 }]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [{ "type": "command", "command": "openpet react", "timeout": 5 }]
+      }
     ]
   },
-  "statusLine": { "type": "command", "command": "openpet statusline" }
+  "statusLine": { "type": "command", "command": "openpet statusline", "refreshInterval": 1 }
 }

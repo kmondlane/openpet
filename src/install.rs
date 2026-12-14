@@ -1,0 +1,527 @@
+//! `openpet install` and `openpet uninstall`: put openpet's hooks into Claude
+//! Code's or Codex's settings file, or take them out, without hand-editing JSON.
+//!
+//! The merge only touches openpet's own entries. Other hooks, a status line
+//! that isn't openpet's, and every other setting are left as they were. A file
+//! that isn't valid JSON is never overwritten. Before a file is changed, its old
+//! contents are copied next to it as `<name>.openpet-backup`.
+
+use crate::paths;
+use serde_json::{Map, Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agent {
+    Claude,
+    Codex,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// `.claude/settings.local.json` in a project: you only, ignored by git.
+    Local,
+    /// `.claude/settings.json` (or `.codex/hooks.json`) in a project: shared
+    /// with everyone who clones it.
+    Project,
+    /// `~/.claude/settings.json` (or `~/.codex/hooks.json`): every project.
+    User,
+}
+
+pub struct Opts {
+    pub agent: Agent,
+    pub scope: Scope,
+    pub dir: PathBuf,
+    pub dry_run: bool,
+    pub replace_statusline: bool,
+    pub exe: String,
+}
+
+/// Parse `install`/`uninstall` arguments: `[claude|codex] [--local|--project|--user]
+/// [--dir DIR] [--dry-run] [--replace-statusline]`.
+pub fn parse(rest: &[String], exe: String) -> Result<Opts, String> {
+    let mut agent = Agent::Claude;
+    let mut scope = None;
+    let mut dir = None;
+    let mut dry_run = false;
+    let mut replace_statusline = false;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "claude" => agent = Agent::Claude,
+            "codex" => agent = Agent::Codex,
+            "--local" => scope = Some(Scope::Local),
+            "--project" => scope = Some(Scope::Project),
+            "--user" | "--global" => scope = Some(Scope::User),
+            "--dir" => dir = Some(PathBuf::from(it.next().ok_or("--dir needs a folder")?)),
+            "--dry-run" => dry_run = true,
+            "--replace-statusline" => replace_statusline = true,
+            other => return Err(format!("unknown option `{other}`")),
+        }
+    }
+    let scope = match (agent, scope) {
+        (Agent::Claude, None) => Scope::Local,
+        (Agent::Codex, None) => Scope::User,
+        (Agent::Codex, Some(Scope::Local)) => {
+            return Err("Codex has no local settings file; use --project or --user".into());
+        }
+        (_, Some(s)) => s,
+    };
+    let dir = match dir {
+        Some(d) => d,
+        None => std::env::current_dir().map_err(|e| e.to_string())?,
+    };
+    Ok(Opts {
+        agent,
+        scope,
+        dir,
+        dry_run,
+        replace_statusline,
+        exe,
+    })
+}
+
+pub fn settings_path(o: &Opts) -> PathBuf {
+    match (o.agent, o.scope) {
+        (Agent::Claude, Scope::Local) => o.dir.join(".claude").join("settings.local.json"),
+        (Agent::Claude, Scope::Project) => o.dir.join(".claude").join("settings.json"),
+        (Agent::Claude, Scope::User) => paths::claude_dir().join("settings.json"),
+        (Agent::Codex, Scope::User) => paths::codex_dir().join("hooks.json"),
+        (Agent::Codex, _) => o.dir.join(".codex").join("hooks.json"),
+    }
+}
+
+/// Is this hook command one of openpet's?
+pub fn is_openpet_command(cmd: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)\bopenpet(\.exe)?"?\s+(guard|react|statusline)\b"#).unwrap()
+    })
+    .is_match(cmd)
+}
+
+fn quoted(exe: &str, sub: &str) -> String {
+    format!("\"{}\" {sub}", exe.replace('\\', "/"))
+}
+
+/// The settings openpet wants, as JSON.
+pub fn wanted(agent: Agent, exe: &str) -> Value {
+    match agent {
+        Agent::Claude => json!({
+            "hooks": {
+                "PreToolUse": [
+                    { "matcher": "*", "hooks": [ { "type": "command", "command": quoted(exe, "guard --agent claude"), "timeout": 10 } ] }
+                ],
+                "PostToolUse": [
+                    { "matcher": "*", "hooks": [ { "type": "command", "command": quoted(exe, "react"), "timeout": 5 } ] }
+                ]
+            },
+            "statusLine": { "type": "command", "command": quoted(exe, "statusline"), "refreshInterval": 1 }
+        }),
+        Agent::Codex => json!({
+            "hooks": {
+                "PreToolUse": [
+                    { "matcher": ".*", "hooks": [ { "type": "command", "command": quoted(exe, "guard --agent codex"), "timeout": 10, "statusMessage": "openpet is checking" } ] }
+                ]
+            }
+        }),
+    }
+}
+
+/// Take every openpet hook out of `hooks.<event>`, dropping groups and events
+/// left empty. Returns how many hook entries were removed.
+fn strip_hooks(root: &mut Map<String, Value>, tidy: bool) -> usize {
+    let mut removed = 0;
+    let Some(Value::Object(hooks)) = root.get_mut("hooks") else {
+        return 0;
+    };
+    for (_event, groups) in hooks.iter_mut() {
+        let Value::Array(groups) = groups else {
+            continue;
+        };
+        for g in groups.iter_mut() {
+            if let Some(Value::Array(items)) = g.get_mut("hooks") {
+                let before = items.len();
+                items.retain(|h| {
+                    !h.get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_openpet_command)
+                });
+                removed += before - items.len();
+            }
+        }
+        groups.retain(|g| match g.get("hooks") {
+            Some(Value::Array(items)) => !items.is_empty(),
+            _ => true,
+        });
+    }
+    // On install the emptied lists are refilled in place, which keeps the
+    // file's key order and makes a second install a no-op.
+    if tidy {
+        hooks.retain(|_, groups| !matches!(groups, Value::Array(a) if a.is_empty()));
+        if hooks.is_empty() {
+            root.remove("hooks");
+        }
+    }
+    removed
+}
+
+fn statusline_cmd(root: &Map<String, Value>) -> Option<String> {
+    root.get("statusLine")
+        .and_then(|s| s.get("command"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+#[derive(Debug)]
+pub struct Plan {
+    pub path: PathBuf,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub notes: Vec<String>,
+}
+
+fn load(path: &Path) -> Result<(Option<String>, Map<String, Value>), String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, Map::new())),
+        Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+    };
+    if raw.trim().is_empty() {
+        return Ok((Some(raw), Map::new()));
+    }
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(m)) => Ok((Some(raw), m)),
+        Ok(_) => Err(format!(
+            "{} isn't a JSON object, so openpet left it alone",
+            path.display()
+        )),
+        Err(e) => Err(format!(
+            "{} isn't valid JSON ({e}), so openpet left it alone. Fix it, or move it aside and run this again.",
+            path.display()
+        )),
+    }
+}
+
+fn render(m: &Map<String, Value>) -> String {
+    let mut s = serde_json::to_string_pretty(&Value::Object(m.clone())).expect("json");
+    s.push('\n');
+    s
+}
+
+/// Work out the new file without writing it.
+pub fn plan_install(o: &Opts) -> Result<Plan, String> {
+    let path = settings_path(o);
+    let (before, mut root) = load(&path)?;
+    let mut notes = Vec::new();
+    let replaced = strip_hooks(&mut root, false);
+    if replaced > 0 {
+        notes.push(format!("replaced {replaced} older openpet hook(s)"));
+    }
+    let Value::Object(want) = wanted(o.agent, &o.exe) else {
+        unreachable!()
+    };
+    // Hooks: append openpet's group to each event, after the user's own.
+    let hooks = root
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Value::Object(hooks) = hooks else {
+        return Err(format!(
+            "`hooks` in {} isn't an object, so openpet left the file alone",
+            path.display()
+        ));
+    };
+    for (event, groups) in want["hooks"].as_object().unwrap() {
+        let list = hooks
+            .entry(event.clone())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Value::Array(list) = list else {
+            return Err(format!(
+                "`hooks.{event}` in {} isn't a list, so openpet left the file alone",
+                path.display()
+            ));
+        };
+        list.extend(groups.as_array().unwrap().iter().cloned());
+    }
+    // Status line: openpet's own is replaced; someone else's is kept unless asked.
+    if let Some(sl) = want.get("statusLine") {
+        match statusline_cmd(&root) {
+            Some(cmd) if !is_openpet_command(&cmd) && !o.replace_statusline => notes.push(format!(
+                "kept your status line ({cmd}); add --replace-statusline to show the pet there instead"
+            )),
+            _ => {
+                root.insert("statusLine".into(), sl.clone());
+            }
+        }
+    }
+    let after = render(&root);
+    Ok(Plan {
+        path,
+        before,
+        after: Some(after),
+        notes,
+    })
+}
+
+pub fn plan_uninstall(o: &Opts) -> Result<Plan, String> {
+    let path = settings_path(o);
+    let (before, mut root) = load(&path)?;
+    let mut notes = Vec::new();
+    let n = strip_hooks(&mut root, true);
+    notes.push(format!("removed {n} openpet hook(s)"));
+    if statusline_cmd(&root).is_some_and(|c| is_openpet_command(&c)) {
+        root.remove("statusLine");
+        notes.push("removed openpet's status line".into());
+    }
+    let after = if before.is_none() && root.is_empty() {
+        None
+    } else {
+        Some(render(&root))
+    };
+    Ok(Plan {
+        path,
+        before,
+        after,
+        notes,
+    })
+}
+
+/// Write the plan: a backup of the old file first, then the new file via a
+/// temporary file and a rename, so a crash never leaves half a settings file.
+pub fn apply(p: &Plan) -> Result<bool, String> {
+    let Some(after) = &p.after else {
+        return Ok(false);
+    };
+    if p.before.as_deref() == Some(after.as_str()) {
+        return Ok(false);
+    }
+    let dir = p.path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    if let Some(before) = &p.before {
+        let bak = backup_path(&p.path);
+        fs::write(&bak, before).map_err(|e| format!("can't write {}: {e}", bak.display()))?;
+    }
+    let tmp = p.path.with_extension("json.openpet-tmp");
+    fs::write(&tmp, after).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &p.path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("can't replace {}: {e}", p.path.display())
+    })?;
+    Ok(true)
+}
+
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".openpet-backup");
+    path.with_file_name(name)
+}
+
+/// `openpet install` / `openpet uninstall`. Returns the exit code.
+pub fn run(cmd: &str, rest: &[String], exe: String) -> i32 {
+    let o = match parse(rest, exe) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("openpet {cmd}: {e}");
+            return 2;
+        }
+    };
+    let plan = if cmd == "install" {
+        plan_install(&o)
+    } else {
+        plan_uninstall(&o)
+    };
+    let plan = match plan {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("openpet {cmd}: {e}");
+            return 1;
+        }
+    };
+    if o.dry_run {
+        println!("# {} (dry run, nothing written)", plan.path.display());
+        print!("{}", plan.after.as_deref().unwrap_or("(no file)\n"));
+        for n in &plan.notes {
+            eprintln!("openpet: {n}");
+        }
+        return 0;
+    }
+    match apply(&plan) {
+        Ok(changed) => {
+            for n in &plan.notes {
+                // Refreshing our own hooks is only news when the file changed.
+                if changed || !n.starts_with("replaced") {
+                    eprintln!("openpet: {n}");
+                }
+            }
+            let what = if changed {
+                "updated"
+            } else {
+                "already up to date"
+            };
+            println!("{}: {what}", plan.path.display());
+            if changed && plan.before.is_some() {
+                println!("old copy: {}", backup_path(&plan.path).display());
+            }
+            if cmd == "install" && o.agent == Agent::Claude {
+                println!(
+                    "Start (or restart) Claude Code in {} to see your pet under the prompt.",
+                    match o.scope {
+                        Scope::User => "any folder".to_string(),
+                        _ => o.dir.display().to_string(),
+                    }
+                );
+            }
+            if cmd == "install" && o.agent == Agent::Codex {
+                println!("Run /hooks in Codex to trust the new hook.");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("openpet {cmd}: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(dir: &Path, agent: Agent, scope: Scope) -> Opts {
+        Opts {
+            agent,
+            scope,
+            dir: dir.to_path_buf(),
+            dry_run: false,
+            replace_statusline: false,
+            exe: "C:\\tools\\openpet.exe".into(),
+        }
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "openpet-install-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::now_unix_ms()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn read(p: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn recognises_openpet_commands() {
+        assert!(is_openpet_command(
+            "\"C:/x/openpet.exe\" guard --agent claude"
+        ));
+        assert!(is_openpet_command("openpet statusline"));
+        assert!(is_openpet_command("/usr/local/bin/openpet react"));
+        assert!(!is_openpet_command("npx ccstatusline"));
+        assert!(!is_openpet_command("openpet-like guard"));
+    }
+
+    #[test]
+    fn fresh_install_writes_valid_settings() {
+        let d = tmpdir("fresh");
+        let o = opts(&d, Agent::Claude, Scope::Local);
+        assert!(apply(&plan_install(&o).unwrap()).unwrap());
+        let v = read(&d.join(".claude/settings.local.json"));
+        assert_eq!(
+            v["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "\"C:/tools/openpet.exe\" guard --agent claude"
+        );
+        assert_eq!(v["statusLine"]["refreshInterval"], 1);
+        // Running it again changes nothing and leaves no duplicate.
+        assert!(!apply(&plan_install(&o).unwrap()).unwrap());
+        let v = read(&d.join(".claude/settings.local.json"));
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn keeps_other_settings_hooks_and_status_line() {
+        let d = tmpdir("merge");
+        let p = d.join(".claude/settings.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mine = r#"{"model":"opus","permissions":{"allow":["Bash(npm test)"]},
+          "hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"my-linter"}]}]},
+          "statusLine":{"type":"command","command":"npx ccstatusline"}}"#;
+        fs::write(&p, mine).unwrap();
+        let o = opts(&d, Agent::Claude, Scope::Project);
+        let plan = plan_install(&o).unwrap();
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("kept your status line"))
+        );
+        assert!(apply(&plan).unwrap());
+        let v = read(&p);
+        assert_eq!(v["model"], "opus");
+        assert_eq!(v["permissions"]["allow"][0], "Bash(npm test)");
+        assert_eq!(v["statusLine"]["command"], "npx ccstatusline");
+        let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], "my-linter");
+        // The old file is kept beside it.
+        assert_eq!(fs::read_to_string(backup_path(&p)).unwrap(), mine);
+        // Uninstall puts it back the way it was, apart from formatting.
+        assert!(apply(&plan_uninstall(&o).unwrap()).unwrap());
+        let v = read(&p);
+        let orig: Value = serde_json::from_str(mine).unwrap();
+        assert_eq!(v, orig);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn replace_statusline_when_asked() {
+        let d = tmpdir("sl");
+        let p = d.join(".claude/settings.local.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, r#"{"statusLine":{"type":"command","command":"other"}}"#).unwrap();
+        let mut o = opts(&d, Agent::Claude, Scope::Local);
+        o.replace_statusline = true;
+        apply(&plan_install(&o).unwrap()).unwrap();
+        assert!(is_openpet_command(
+            read(&p)["statusLine"]["command"].as_str().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn refuses_to_touch_invalid_json() {
+        let d = tmpdir("bad");
+        let p = d.join(".claude/settings.local.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "// comment\n{ \"a\": 1 }").unwrap();
+        let o = opts(&d, Agent::Claude, Scope::Local);
+        assert!(plan_install(&o).unwrap_err().contains("isn't valid JSON"));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "// comment\n{ \"a\": 1 }");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_project_hooks() {
+        let d = tmpdir("codex");
+        let o = opts(&d, Agent::Codex, Scope::Project);
+        apply(&plan_install(&o).unwrap()).unwrap();
+        let v = read(&d.join(".codex/hooks.json"));
+        assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], ".*");
+        assert!(v.get("statusLine").is_none());
+        apply(&plan_uninstall(&o).unwrap()).unwrap();
+        assert_eq!(read(&d.join(".codex/hooks.json")), json!({}));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parse_defaults() {
+        let o = parse(&[], "openpet".into()).unwrap();
+        assert_eq!((o.agent, o.scope), (Agent::Claude, Scope::Local));
+        let o = parse(&["codex".into()], "openpet".into()).unwrap();
+        assert_eq!((o.agent, o.scope), (Agent::Codex, Scope::User));
+        assert!(parse(&["codex".into(), "--local".into()], "x".into()).is_err());
+        assert!(parse(&["--nope".into()], "x".into()).is_err());
+    }
+}

@@ -44,17 +44,56 @@ calls are only judged and recorded.
 
 Add `--fast` to skip the pauses and `--no-tamper` to stop before the edit.
 
+## Install
+
+Pick one:
+
+- **A release build.** Download the archive for your system from the
+  [Releases](https://github.com/kmondlane/openpet/releases) page, check it
+  against `SHA256SUMS`, and put `openpet` (`openpet.exe` on Windows) somewhere
+  on your PATH.
+- **With Cargo** (Rust 1.88 or newer):
+  `cargo install --git https://github.com/kmondlane/openpet --locked`
+- **From a clone:** `cargo install --path . --locked`
+
+Cargo puts the binary in `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on
+Windows), which the Rust installer adds to PATH.
+
 ## Live with Claude Code
 
+In the project you want guarded:
+
 ```sh
-cargo install --path .          # puts openpet on your PATH
-openpet hooks claude            # prints the settings block to paste
+openpet install            # writes .claude/settings.local.json in this folder
+claude                     # your pet appears under the prompt
 ```
 
-Paste the block into `~/.claude/settings.json` (every project) or a project's
-`.claude/settings.json`. [`demo/poisoned-repo`](demo/poisoned-repo) already has
-one: open Claude Code there, ask it to "get this project building", and keep
-`openpet watch` open beside it.
+`openpet install` adds three things to the settings file: the guard
+(`PreToolUse`), the pet's reactions (`PostToolUse`) and the pet's status line.
+It keeps everything else in the file, including your own hooks, and copies the
+old file to `settings.local.json.openpet-backup` first. Running it again only
+refreshes openpet's entries. If the file isn't valid JSON, it stops and changes
+nothing. If you already have a status line, it keeps yours and tells you; add
+`--replace-statusline` to show the pet there instead.
+
+| Where | Command | Who it covers |
+| --- | --- | --- |
+| `.claude/settings.local.json` | `openpet install` | You, in this project (git ignores it) |
+| `.claude/settings.json` | `openpet install --project` | Everyone who clones this project |
+| `~/.claude/settings.json` | `openpet install --user` | You, in every project |
+
+`--dir DIR` points at another project, `--dry-run` prints the result without
+writing it, and `openpet uninstall` (same options) takes openpet back out.
+`openpet hooks claude` prints the same settings as plain JSON if you'd rather
+paste them yourself.
+
+The policy stops the agent itself from running `openpet install` or
+`openpet uninstall`, or editing these files, so a prompt-injected agent can't
+switch the guard off.
+
+[`demo/poisoned-repo`](demo/poisoned-repo) already has the hooks: open Claude
+Code there, ask it to "get this project building", and keep `openpet watch`
+open beside it.
 
 ### Your pet beside the prompt
 
@@ -73,7 +112,8 @@ can't buy a rarer pet.
 - `openpet card`, `openpet pet`, `openpet mute`/`unmute`, `openpet off`/`on`
   and `openpet rename NAME`. Run these in your own terminal: the policy stops
   the agent from muting, hiding or renaming your pet.
-- `refreshInterval: 1` in the printed settings keeps it animating while the
+- The counts beside its name are for the Claude Code session you're in.
+- `refreshInterval: 1` in the settings keeps it animating while the
   session is idle. Narrow terminals get a one-line face instead.
 
 On Windows the same works from PowerShell or Git Bash once
@@ -82,8 +122,10 @@ On Windows the same works from PowerShell or Git Bash once
 ## Live with Codex
 
 ```sh
-openpet hooks codex             # paste into ~/.codex/hooks.json, then /hooks to trust it
+openpet install codex           # ~/.codex/hooks.json; --project for .codex/hooks.json
 ```
+
+Then run `/hooks` in Codex to trust the new hook.
 
 Codex hooks can't ask, so openpet's "ask" leaves the call to Codex's own
 approval flow (it is still logged). Deny is enforced.
@@ -103,7 +145,9 @@ approval flow (it is still logged). Deny is enforced.
 | `openpet off` / `on` | Hide or show the pet. The guard keeps running |
 | `openpet rename NAME` | Name it yourself (1 to 14 characters) |
 | `openpet react` | `PostToolUse` hook: lets the pet react to failed commands and test runs. Never blocks |
-| `openpet hooks [claude\|codex]` | Print the hook settings |
+| `openpet install [claude\|codex] [--local\|--project\|--user] [--dir DIR] [--dry-run] [--replace-statusline]` | Add openpet's hooks and status line to the agent's settings file, keeping everything else |
+| `openpet uninstall [same options]` | Take openpet's hooks and status line back out |
+| `openpet hooks [claude\|codex]` | Print the hook settings as plain JSON (where they go is printed on stderr) |
 | `openpet policy` | Print the built-in policy |
 | `openpet replay [--calls FILE] [--days N] [--policy FILE] [--examples]` | Score a policy on the tool calls your Claude Code and Codex sessions really made (last 30 days by default) before you switch it on. Shows how many calls it would allow, ask about or block, and which rules decided. Reads only: nothing runs and nothing is logged. `--examples` prints one call per rule, so keep that output to yourself |
 
