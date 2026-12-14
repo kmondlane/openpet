@@ -1,11 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (not tagged yet)
 
+See [docs/release-notes/v0.2.0.md](docs/release-notes/v0.2.0.md).
+
+- A pet of your own beside Claude Code's prompt, with speech bubbles, a card
+  and `pet`, `mute`, `off`, `rename`.
+- `openpet doctor`: a read-only check of the install that names problems and
+  fixes, including hooks that point at a moved binary.
 - `openpet install` and `openpet uninstall` write openpet's hooks and the pet's
   status line into Claude Code's or Codex's settings file. They keep every other
-  setting, back the old file up to `~/.openpet/backups/` first, refuse to touch a file that isn't valid
-  JSON, and keep a status line that isn't openpet's unless asked.
+  setting, back the old file up to `~/.openpet/backups/` first,
+  refuse to touch a file that isn't valid JSON, and keep a status line that isn't openpet's unless asked.
 - `openpet hooks` prints plain JSON on stdout (the hint about where it goes is
   on stderr), so its output can be saved straight to a settings file.
 - The status line counts only the calls from the Claude Code session it is
@@ -17,5 +23,4 @@
 
 ## 0.1.0
 
-- The guard, the tamper-evident log, `watch`, `demo`, `replay`, and a pet of
-  your own beside Claude Code's prompt.
+- The guard, the tamper-evident log, `watch`, `demo` and `replay`.

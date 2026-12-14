@@ -1,0 +1,358 @@
+//! `openpet doctor`: a read-only check of an install. It looks at the policy,
+//! the log, the pet and every settings file openpet can be wired into, and says
+//! what's wrong in plain words. It never writes anything.
+
+use crate::install::{self, Agent, Opts, Scope};
+use crate::paths::Paths;
+use crate::{audit, companion, guard};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Level {
+    Ok,
+    Warn,
+    Fail,
+}
+
+pub struct Line {
+    pub level: Level,
+    pub text: String,
+}
+
+fn line(level: Level, text: impl Into<String>) -> Line {
+    Line {
+        level,
+        text: text.into(),
+    }
+}
+
+/// The program a hook command runs: the quoted path, or the first word.
+pub fn program_of(cmd: &str) -> String {
+    let c = cmd.trim().trim_start_matches('&').trim();
+    if let Some(rest) = c.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").to_string()
+    } else {
+        c.split_whitespace().next().unwrap_or("").to_string()
+    }
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .flat_map(|d| [d.join(name), d.join(format!("{name}.exe"))])
+        .find(|p| p.is_file())
+}
+
+/// Does the program a hook runs exist? A bare name is looked up on PATH.
+fn program_exists(prog: &str) -> bool {
+    let p = Path::new(prog);
+    if p.components().count() > 1 {
+        p.is_file() || p.with_extension("exe").is_file()
+    } else {
+        on_path(prog).is_some()
+    }
+}
+
+/// openpet's commands in one settings file, by what they do.
+#[derive(Default, Debug)]
+pub struct Wired {
+    pub guard: Vec<String>,
+    pub react: Vec<String>,
+    pub statusline: Vec<String>,
+}
+
+pub fn wired(v: &Value) -> Wired {
+    let mut w = Wired::default();
+    let mut push = |cmd: &str| {
+        if !install::is_openpet_command(cmd) {
+            return;
+        }
+        let words: Vec<&str> = cmd.split_whitespace().collect();
+        if words.contains(&"guard") {
+            w.guard.push(cmd.to_string());
+        } else if words.contains(&"react") {
+            w.react.push(cmd.to_string());
+        } else if words.contains(&"statusline") {
+            w.statusline.push(cmd.to_string());
+        }
+    };
+    if let Some(Value::Object(hooks)) = v.get("hooks") {
+        for groups in hooks.values() {
+            for g in groups.as_array().into_iter().flatten() {
+                for h in g
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(c) = h.get("command").and_then(Value::as_str) {
+                        push(c);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(c) = v
+        .get("statusLine")
+        .and_then(|s| s.get("command"))
+        .and_then(Value::as_str)
+    {
+        push(c);
+    }
+    w
+}
+
+fn check_settings(out: &mut Vec<Line>, label: &str, path: &Path, claude: bool) -> bool {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let v: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            out.push(line(
+                Level::Fail,
+                format!(
+                    "{label}: {} isn't valid JSON ({e}), so the agent ignores it",
+                    path.display()
+                ),
+            ));
+            return false;
+        }
+    };
+    let w = wired(&v);
+    if w.guard.is_empty() && w.react.is_empty() && w.statusline.is_empty() {
+        return false;
+    }
+    let mut parts = Vec::new();
+    if !w.guard.is_empty() {
+        parts.push("guard");
+    }
+    if claude && !w.react.is_empty() {
+        parts.push("reactions");
+    }
+    if claude && !w.statusline.is_empty() {
+        parts.push("pet");
+    }
+    out.push(line(
+        Level::Ok,
+        format!("{label}: {} ({})", parts.join(", "), path.display()),
+    ));
+    if w.guard.is_empty() {
+        out.push(line(
+            Level::Fail,
+            format!(
+                "{label}: the pet is set up but the guard isn't. Run `openpet install` to add it."
+            ),
+        ));
+    }
+    if w.guard.len() > 1 {
+        out.push(line(
+            Level::Warn,
+            format!(
+                "{label}: the guard is listed {} times, so every call is logged that many times. `openpet install` tidies this up.",
+                w.guard.len()
+            ),
+        ));
+    }
+    if claude && !w.guard.is_empty() && w.statusline.is_empty() {
+        out.push(line(
+            Level::Warn,
+            format!(
+                "{label}: another status line is in use, so the pet doesn't show. `openpet install --replace-statusline` swaps it."
+            ),
+        ));
+    }
+    for cmd in w.guard.iter().chain(&w.react).chain(&w.statusline) {
+        let prog = program_of(cmd);
+        if !program_exists(&prog) {
+            out.push(line(
+                Level::Fail,
+                format!(
+                    "{label}: `{prog}` doesn't exist. The agent treats a hook it can't start as a non-blocking error, so calls go through unguarded. Run `openpet install` again from the openpet you use now."
+                ),
+            ));
+            break;
+        }
+    }
+    true
+}
+
+pub fn run(paths: &Paths, dir: &Path) -> i32 {
+    let mut out = Vec::new();
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "openpet".into());
+    out.push(line(
+        Level::Ok,
+        format!("openpet {} at {exe}", env!("CARGO_PKG_VERSION")),
+    ));
+    match on_path("openpet") {
+        Some(p) => out.push(line(Level::Ok, format!("on PATH: {}", p.display()))),
+        None => out.push(line(
+            Level::Warn,
+            "openpet isn't on PATH. That's fine for hooks written by `openpet install` (they use the full path), but you'll need the full path to run it yourself.",
+        )),
+    }
+
+    // Policy.
+    match guard::load_policy(paths) {
+        Ok(_) if paths.policy().is_file() => out.push(line(
+            Level::Ok,
+            format!("policy: your own, {}", paths.policy().display()),
+        )),
+        Ok(_) => out.push(line(Level::Ok, "policy: built in")),
+        Err(e) => out.push(line(
+            Level::Fail,
+            format!(
+                "policy: {e}. Every call is blocked until {} is fixed or removed.",
+                paths.policy().display()
+            ),
+        )),
+    }
+
+    // Log.
+    let r = audit::verify(paths);
+    if r.entries.is_empty() && r.broken.is_none() {
+        out.push(line(
+            Level::Ok,
+            "log: empty so far (it starts with the first tool call)",
+        ));
+    } else if let Some(b) = &r.broken {
+        out.push(line(
+            Level::Fail,
+            format!(
+                "log: broken at line {}: {}. Run `openpet verify` for details.",
+                b.line, b.why
+            ),
+        ));
+    } else {
+        out.push(line(
+            Level::Ok,
+            format!(
+                "log: intact, {} entries ({} allowed, {} asked, {} blocked)",
+                r.entries.len(),
+                r.counts.allow,
+                r.counts.ask,
+                r.counts.deny
+            ),
+        ));
+    }
+
+    // Pet (read only: a pet that hasn't hatched yet is not a problem).
+    if paths.home.join("pet.json").is_file() {
+        let soul = companion::load_or_hatch(paths);
+        let bones = companion::bones(&soul.seed);
+        let mut t = format!("pet: {}", companion::name_of(&soul, &bones));
+        if soul.hidden {
+            t.push_str(" (hidden: `openpet on` shows it)");
+        } else if soul.muted {
+            t.push_str(" (muted: `openpet unmute` lets it speak)");
+        }
+        out.push(line(Level::Ok, t));
+    } else {
+        out.push(line(
+            Level::Ok,
+            "pet: not hatched yet (it hatches the first time the status line runs, or with `openpet card`)",
+        ));
+    }
+
+    // Settings files.
+    let opts = |agent, scope| Opts {
+        agent,
+        scope,
+        dir: dir.to_path_buf(),
+        dry_run: true,
+        replace_statusline: false,
+        exe: exe.clone(),
+    };
+    let mut any = false;
+    for (label, agent, scope) in [
+        (
+            "Claude Code, this project (local)",
+            Agent::Claude,
+            Scope::Local,
+        ),
+        (
+            "Claude Code, this project (shared)",
+            Agent::Claude,
+            Scope::Project,
+        ),
+        ("Claude Code, all projects", Agent::Claude, Scope::User),
+        ("Codex, this project", Agent::Codex, Scope::Project),
+        ("Codex, all projects", Agent::Codex, Scope::User),
+    ] {
+        let p = install::settings_path(&opts(agent, scope));
+        any |= check_settings(&mut out, label, &p, agent == Agent::Claude);
+    }
+    if !any {
+        out.push(line(
+            Level::Warn,
+            format!(
+                "openpet isn't wired into Claude Code or Codex for {}. Run `openpet install` there.",
+                dir.display()
+            ),
+        ));
+    }
+
+    let mut code = 0;
+    for l in &out {
+        let mark = match l.level {
+            Level::Ok => "✓",
+            Level::Warn => "!",
+            Level::Fail => {
+                code = 1;
+                "✗"
+            }
+        };
+        println!("{mark} {}", l.text);
+    }
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn finds_the_program() {
+        assert_eq!(
+            program_of("\"C:/Program Files/openpet/openpet.exe\" guard --agent claude"),
+            "C:/Program Files/openpet/openpet.exe"
+        );
+        assert_eq!(program_of("openpet statusline"), "openpet");
+        assert_eq!(program_of("& \"/x/openpet\" react"), "/x/openpet");
+    }
+
+    #[test]
+    fn sorts_openpet_commands() {
+        let v = install::wanted(Agent::Claude, "/x/openpet");
+        let w = wired(&v);
+        assert_eq!(
+            (w.guard.len(), w.react.len(), w.statusline.len()),
+            (1, 1, 1)
+        );
+        let v = json!({"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"my-linter"}]}]},
+                       "statusLine":{"type":"command","command":"npx ccstatusline"}});
+        let w = wired(&v);
+        assert!(w.guard.is_empty() && w.statusline.is_empty());
+    }
+
+    #[test]
+    fn flags_a_missing_binary() {
+        let d = std::env::temp_dir().join(format!("openpet-doctor-{}", std::process::id()));
+        let p = d.join("settings.json");
+        std::fs::create_dir_all(&d).unwrap();
+        let v = install::wanted(Agent::Claude, "/nowhere/gone/openpet");
+        std::fs::write(&p, v.to_string()).unwrap();
+        let mut out = Vec::new();
+        assert!(check_settings(&mut out, "t", &p, true));
+        assert!(
+            out.iter()
+                .any(|l| l.level == Level::Fail && l.text.contains("doesn't exist"))
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
