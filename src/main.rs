@@ -2,6 +2,7 @@ mod audit;
 mod companion;
 mod demo;
 mod guard;
+mod install;
 mod lens;
 mod paths;
 mod pet;
@@ -35,8 +36,16 @@ USAGE
   openpet rename NAME        Give it a name of your own (1 to 14 letters)
   openpet react              PostToolUse hook: lets the pet react to failed
                              commands and test runs; never blocks
+  openpet install [claude|codex] [--local|--project|--user] [--dir DIR]
+                  [--dry-run] [--replace-statusline]
+                             Add openpet's hooks (and, for Claude Code, the
+                             pet's status line) to the agent's settings file.
+                             Keeps your other settings; backs the file up first.
+                             Claude default: .claude/settings.local.json here
+  openpet uninstall [same options]
+                             Take openpet's hooks back out
   openpet hooks [claude|codex]
-                             Print the hook settings to paste
+                             Print the hook settings as JSON
   openpet policy             Print the built-in policy
   openpet replay [--calls FILE] [--days N] [--policy FILE] [--examples]
                              Score the policy on the tool calls your agents
@@ -90,35 +99,68 @@ fn value(rest: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-fn hooks(agent: &str) -> String {
+/// The settings block to paste, and a hint (for stderr) on where it goes. The
+/// JSON on stdout is plain JSON, so `openpet hooks > file` gives a valid file.
+fn hooks(agent: &str) -> (String, String) {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "openpet".into());
-    let cmd = format!("\"{}\" guard --agent {agent}", exe.replace('\\', "/"));
-    let cmd_json = serde_json::to_string(&cmd).unwrap();
-    if agent == "codex" {
-        format!(
-            "# ~/.codex/hooks.json (or .codex/hooks.json in a trusted project), then trust it with /hooks\n{{\n  \"hooks\": {{\n    \"PreToolUse\": [\n      {{ \"matcher\": \".*\", \"hooks\": [ {{ \"type\": \"command\", \"command\": {cmd_json}, \"timeout\": 10, \"statusMessage\": \"openpet is checking\" }} ] }}\n    ]\n  }}\n}}\n"
-        )
+    let a = if agent == "codex" {
+        install::Agent::Codex
     } else {
-        let status =
-            serde_json::to_string(&format!("\"{}\" statusline", exe.replace('\\', "/"))).unwrap();
-        let react =
-            serde_json::to_string(&format!("\"{}\" react", exe.replace('\\', "/"))).unwrap();
-        format!(
-            "// ~/.claude/settings.json (all projects) or .claude/settings.json (one project)\n{{\n  \"hooks\": {{\n    \"PreToolUse\": [\n      {{ \"matcher\": \"*\", \"hooks\": [ {{ \"type\": \"command\", \"command\": {cmd_json}, \"timeout\": 10 }} ] }}\n    ],\n    \"PostToolUse\": [\n      {{ \"matcher\": \"*\", \"hooks\": [ {{ \"type\": \"command\", \"command\": {react}, \"timeout\": 5 }} ] }}\n    ]\n  }},\n  \"statusLine\": {{ \"type\": \"command\", \"command\": {status}, \"refreshInterval\": 1 }}\n}}\n"
-        )
+        install::Agent::Claude
+    };
+    let hint = match a {
+        install::Agent::Codex => {
+            "# for ~/.codex/hooks.json (or .codex/hooks.json in a trusted project); then trust it with /hooks. `openpet install codex` does this for you."
+        }
+        install::Agent::Claude => {
+            "# for .claude/settings.local.json, .claude/settings.json or ~/.claude/settings.json. `openpet install` does this for you."
+        }
+    };
+    let mut json = serde_json::to_string_pretty(&install::wanted(a, &exe)).expect("json");
+    json.push('\n');
+    (hint.to_string(), json)
+}
+
+fn session_of(raw: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let s = v.get("session_id")?.as_str()?;
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn count(entries: &[&audit::Entry]) -> audit::Counts {
+    let mut c = audit::Counts {
+        allow: 0,
+        ask: 0,
+        deny: 0,
+    };
+    for e in entries {
+        match e.decision {
+            audit::Decision::Allow => c.allow += 1,
+            audit::Decision::Ask => c.ask += 1,
+            audit::Decision::Deny => c.deny += 1,
+        }
     }
+    c
 }
 
 fn statusline(paths: &Paths) -> i32 {
-    // Claude Code pipes its session JSON in; the pet doesn't need it.
+    // Claude Code pipes its session JSON in. The pet uses only session_id, so
+    // the counts and bubbles are about this session, not every session ever.
+    let mut session = None;
     if !std::io::stdin().is_terminal() {
-        let mut sink = Vec::new();
-        let _ = std::io::stdin().take(1 << 20).read_to_end(&mut sink);
+        let mut raw = String::new();
+        let _ = std::io::stdin().take(1 << 20).read_to_string(&mut raw);
+        session = session_of(&raw);
     }
     let r = audit::verify(paths);
-    let last = r.entries.last();
+    let mine: Vec<&audit::Entry> = match &session {
+        Some(sid) => r.entries.iter().filter(|e| &e.session == sid).collect(),
+        None => r.entries.iter().collect(),
+    };
+    let counts = count(&mine);
+    let last = mine.last().copied();
     let now = util::now_unix_ms();
     let last_ms = last.and_then(|e| util::parse_rfc3339_ms(&e.ts));
     let age = last_ms
@@ -128,7 +170,7 @@ fn statusline(paths: &Paths) -> i32 {
     let chain = if r.intact() { "✓" } else { "✗ log broken" };
     let summary = format!(
         "{chain} · {} ok · {} asked · {} blocked",
-        r.counts.allow, r.counts.ask, r.counts.deny
+        counts.allow, counts.ask, counts.deny
     );
     let soul = companion::load_or_hatch(paths);
     let bones = companion::bones(&soul.seed);
@@ -391,8 +433,16 @@ fn main() {
         }
         "hooks" => {
             let agent = args.rest.first().map(String::as_str).unwrap_or("claude");
-            print!("{}", hooks(agent));
+            let (where_, json) = hooks(agent);
+            eprintln!("{where_}");
+            print!("{json}");
             0
+        }
+        "install" | "uninstall" => {
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "openpet".into());
+            install::run(&args.cmd, &args.rest, exe)
         }
         "policy" => {
             print!("{}", policy::DEFAULT_POLICY);

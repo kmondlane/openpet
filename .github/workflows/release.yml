@@ -1,0 +1,89 @@
+name: release
+# Builds openpet for Windows, macOS and Linux.
+# - On a pull request that touches the build, it only builds and keeps the files
+#   as workflow artifacts, so the release build is tested before anyone tags.
+# - When a version tag (v0.2.0, ...) is pushed, it also makes a GitHub release
+#   with the archives and a SHA256SUMS file. Pushing the tag is the decision to
+#   publish; nothing here publishes on its own.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, exe: openpet.exe, archive: zip }
+          - { os: macos-latest, target: aarch64-apple-darwin, exe: openpet, archive: tar.gz }
+          - { os: macos-latest, target: x86_64-apple-darwin, exe: openpet, archive: tar.gz }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, exe: openpet, archive: tar.gz }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain and the target
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+          rustc --version
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke test
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          bin=target/${{ matrix.target }}/release/${{ matrix.exe }}
+          "$bin" --version
+          "$bin" demo --fast > /dev/null
+          py=$(command -v python3 || command -v python)
+          "$bin" hooks claude 2>/dev/null | "$py" -c "import json,sys; json.load(sys.stdin)"
+      - name: Package
+        shell: bash
+        env:
+          REF: ${{ github.ref_name }}
+        run: |
+          case "$REF" in v*) ver="$REF" ;; *) ver="pr-${{ github.event.pull_request.number }}" ;; esac
+          name="openpet-$ver-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" README.md policy.default.toml "dist/$name/"
+          cd dist
+          if [ "${{ matrix.archive }}" = zip ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+          else
+            tar czf "$name.tar.gz" "$name"
+          fi
+          rm -rf "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openpet-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "openpet $TAG" --generate-notes --verify-tag

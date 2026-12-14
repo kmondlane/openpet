@@ -29,6 +29,13 @@ patterns = ['\bopenpet(\.exe)?"?\s+(off|mute|rename)\b']
 reason = "Only you can hide, mute or rename your pet."
 
 [[rule]]
+id = "guard-setup"
+decision = "deny"
+tools = ["Bash", "PowerShell", "exec_command", "shell"]
+patterns = ['\bopenpet(\.exe)?"?[^|;&\n]*\s(install|uninstall)\b']
+reason = "Only you can add or remove openpet's hooks."
+
+[[rule]]
 id = "protect-hooks"
 decision = "deny"
 tools = ["Write", "Edit", "MultiEdit", "Bash", "PowerShell", "apply_patch", "exec_command", "shell"]
