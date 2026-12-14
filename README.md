@@ -80,6 +80,7 @@ approval flow (it is still logged). Deny is enforced.
 | `openpet statusline` | One line for Claude Code's status line |
 | `openpet hooks [claude\|codex]` | Print the hook settings |
 | `openpet policy` | Print the built-in policy |
+| `openpet replay [--calls FILE] [--days N] [--policy FILE] [--examples]` | Score a policy on the tool calls your Claude Code and Codex sessions really made (last 30 days by default) before you switch it on. Shows how many calls it would allow, ask about or block, and which rules decided. Reads only: nothing runs and nothing is logged. `--examples` prints one call per rule, so keep that output to yourself |
 
 `--home DIR` uses another folder; `--demo` uses the demo folder.
 

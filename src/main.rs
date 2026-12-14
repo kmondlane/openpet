@@ -5,6 +5,7 @@ mod lens;
 mod paths;
 mod pet;
 mod policy;
+mod replay;
 mod tui;
 mod util;
 
@@ -27,6 +28,10 @@ USAGE
   openpet hooks [claude|codex]
                              Print the hook settings to paste
   openpet policy             Print the built-in policy
+  openpet replay [--calls FILE] [--days N] [--policy FILE] [--examples]
+                             Score the policy on the tool calls your agents
+                             made (Claude Code and Codex logs, last 30 days),
+                             without running or logging anything
 
 OPTIONS
   --home DIR   Use DIR instead of $OPENPET_HOME or ~/.openpet
@@ -123,6 +128,67 @@ fn statusline(paths: &Paths) -> i32 {
         line.push_str(&format!(" · stopped {} ({})", e.tool, e.rule));
     }
     println!("{line}");
+    0
+}
+
+fn run_replay(paths: &Paths, rest: &[String]) -> i32 {
+    let calls = match value(rest, "--calls") {
+        Some(f) => match replay::read_calls_file(std::path::Path::new(&f)) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("openpet: {e}");
+                return 2;
+            }
+        },
+        None => {
+            let days = match value(rest, "--days").map(|d| d.parse::<u64>()) {
+                None => 30,
+                Some(Ok(d)) => d,
+                Some(Err(_)) => {
+                    eprintln!("openpet: --days needs a whole number");
+                    return 2;
+                }
+            };
+            let mut c = replay::read_claude(&paths::claude_dir(), days);
+            c.extend(replay::read_codex(&paths::codex_dir(), days));
+            c
+        }
+    };
+    let (policy, name) = match value(rest, "--policy") {
+        Some(f) => match std::fs::read_to_string(&f)
+            .map_err(|e| format!("can't read {f}: {e}"))
+            .and_then(|t| policy::Policy::parse(&t))
+        {
+            Ok(p) => (p, f),
+            Err(e) => {
+                eprintln!("openpet: {e}");
+                return 2;
+            }
+        },
+        None => match guard::load_policy(paths) {
+            Ok(p) => (
+                p,
+                if paths.policy().exists() {
+                    paths.policy().display().to_string()
+                } else {
+                    "the built-in policy".to_string()
+                },
+            ),
+            Err(e) => {
+                eprintln!("openpet: {e}");
+                return 2;
+            }
+        },
+    };
+    if calls.is_empty() {
+        println!("No tool calls found to replay.");
+        return 0;
+    }
+    let scored = replay::score(&policy, &calls);
+    print!(
+        "{}",
+        replay::report(&calls, &name, &scored, flag(rest, "--examples"))
+    );
     0
 }
 
@@ -230,6 +296,7 @@ fn main() {
             print!("{}", policy::DEFAULT_POLICY);
             0
         }
+        "replay" => run_replay(&paths, &args.rest),
         other => {
             eprintln!("openpet: unknown command `{other}`. See `openpet --help`.");
             2

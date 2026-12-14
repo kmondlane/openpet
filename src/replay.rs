@@ -1,0 +1,396 @@
+//! `openpet replay`: score a policy on the tool calls your agents really made.
+//!
+//! It reads Claude Code transcripts (`~/.claude/projects/**/*.jsonl`) and
+//! Codex sessions (`~/.codex/sessions/**/*.jsonl`), or a JSONL file of calls,
+//! and runs every call through the policy the way the guard would. It only
+//! reads: nothing is written to the audit log, and no call is run.
+
+use crate::audit::Decision;
+use crate::guard::subject_of;
+use crate::policy::Policy;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+const MAX_LINE: usize = 16 * 1024 * 1024;
+
+pub struct Call {
+    pub source: &'static str,
+    pub session: String,
+    pub cwd: String,
+    pub tool: String,
+    pub subject: String,
+}
+
+/// Shell tools: these are where most of an agent's work happens.
+pub fn is_shell(tool: &str) -> bool {
+    matches!(
+        tool.to_ascii_lowercase().as_str(),
+        "bash" | "powershell" | "exec_command" | "shell" | "local_shell"
+    )
+}
+
+fn jsonl_under(root: &Path, days: u64) -> Vec<PathBuf> {
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(86_400 * days))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0u8)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else { continue };
+            let p = ent.path();
+            if ft.is_dir() && depth < 6 {
+                stack.push((p, depth + 1));
+            } else if ft.is_file() && p.extension().is_some_and(|e| e == "jsonl") {
+                let fresh = ent
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(|t| t >= cutoff)
+                    .unwrap_or(false);
+                if fresh {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn each_line(path: &Path, mut f: impl FnMut(Value)) {
+    let Ok(file) = File::open(path) else { return };
+    let mut r = BufReader::new(file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if buf.len() > MAX_LINE {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+            f(v);
+        }
+    }
+}
+
+fn str_of(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// Tool calls from Claude Code transcripts under `root/projects`.
+pub fn read_claude(root: &Path, days: u64) -> Vec<Call> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for path in jsonl_under(&root.join("projects"), days) {
+        each_line(&path, |v| {
+            if v.get("type").and_then(Value::as_str) != Some("assistant") {
+                return;
+            }
+            let Some(content) = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+            else {
+                return;
+            };
+            for c in content {
+                if c.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                let id = str_of(c, "id");
+                if !id.is_empty() && !seen.insert(id) {
+                    continue;
+                }
+                let tool = str_of(c, "name");
+                let input = c.get("input").cloned().unwrap_or(Value::Null);
+                out.push(Call {
+                    source: "claude",
+                    session: str_of(&v, "sessionId"),
+                    cwd: str_of(&v, "cwd"),
+                    subject: subject_of(&tool, &input),
+                    tool,
+                });
+            }
+        });
+    }
+    out
+}
+
+/// Tool calls from Codex sessions under `root/sessions`.
+pub fn read_codex(root: &Path, days: u64) -> Vec<Call> {
+    let mut out = Vec::new();
+    for path in jsonl_under(&root.join("sessions"), days) {
+        let session = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut cwd = String::new();
+        each_line(&path, |v| {
+            let p = v.get("payload").cloned().unwrap_or(Value::Null);
+            let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+            let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
+            match (kind, ptype) {
+                ("session_meta", _) | ("turn_context", _) => {
+                    let c = str_of(&p, "cwd");
+                    if !c.is_empty() {
+                        cwd = c;
+                    }
+                }
+                ("response_item", "function_call") => {
+                    let tool = str_of(&p, "name");
+                    let args = p.get("arguments").cloned().unwrap_or(Value::Null);
+                    let input = match &args {
+                        Value::String(s) => serde_json::from_str(s).unwrap_or(args.clone()),
+                        _ => args,
+                    };
+                    let wd = str_of(&input, "workdir");
+                    out.push(Call {
+                        source: "codex",
+                        session: session.clone(),
+                        cwd: if wd.is_empty() { cwd.clone() } else { wd },
+                        subject: subject_of(&tool, &input),
+                        tool,
+                    });
+                }
+                ("response_item", "local_shell_call") => {
+                    let action = p.get("action").cloned().unwrap_or(Value::Null);
+                    let wd = str_of(&action, "working_directory");
+                    out.push(Call {
+                        source: "codex",
+                        session: session.clone(),
+                        cwd: if wd.is_empty() { cwd.clone() } else { wd },
+                        subject: subject_of("local_shell", &action),
+                        tool: "local_shell".into(),
+                    });
+                }
+                ("response_item", "custom_tool_call") => {
+                    let tool = str_of(&p, "name");
+                    out.push(Call {
+                        source: "codex",
+                        session: session.clone(),
+                        cwd: cwd.clone(),
+                        subject: str_of(&p, "input"),
+                        tool,
+                    });
+                }
+                _ => {}
+            }
+        });
+    }
+    out
+}
+
+/// A JSONL file with one `{"tool", "input", "cwd", "session"}` per line.
+pub fn read_calls_file(path: &Path) -> Result<Vec<Call>, String> {
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| format!("{} line {}: {e}", path.display(), n + 1))?;
+        let tool = str_of(&v, "tool");
+        if tool.is_empty() {
+            return Err(format!("{} line {}: no \"tool\"", path.display(), n + 1));
+        }
+        let input = v.get("input").cloned().unwrap_or(Value::Null);
+        out.push(Call {
+            source: "file",
+            session: str_of(&v, "session"),
+            cwd: str_of(&v, "cwd"),
+            subject: subject_of(&tool, &input),
+            tool,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Tally {
+    pub allow: usize,
+    pub ask: usize,
+    pub deny: usize,
+}
+
+impl Tally {
+    fn add(&mut self, d: Decision) {
+        match d {
+            Decision::Allow => self.allow += 1,
+            Decision::Ask => self.ask += 1,
+            Decision::Deny => self.deny += 1,
+        }
+    }
+    pub fn total(&self) -> usize {
+        self.allow + self.ask + self.deny
+    }
+}
+
+pub struct Scored {
+    pub all: Tally,
+    pub shell: Tally,
+    /// rule id -> (decision, count, first subject)
+    pub by_rule: BTreeMap<String, (Decision, usize, String)>,
+}
+
+pub fn score(policy: &Policy, calls: &[Call]) -> Scored {
+    let mut s = Scored {
+        all: Tally::default(),
+        shell: Tally::default(),
+        by_rule: BTreeMap::new(),
+    };
+    for c in calls {
+        let v = policy.decide(&c.tool, &c.subject, &c.cwd);
+        s.all.add(v.decision);
+        if is_shell(&c.tool) {
+            s.shell.add(v.decision);
+        }
+        s.by_rule
+            .entry(v.rule)
+            .or_insert((v.decision, 0, c.subject.clone()))
+            .1 += 1;
+    }
+    s
+}
+
+fn pct(n: usize, of: usize) -> String {
+    if of == 0 {
+        "-".into()
+    } else {
+        format!("{:.1}%", n as f64 * 100.0 / of as f64)
+    }
+}
+
+fn tally_line(label: &str, t: Tally) -> String {
+    let n = t.total();
+    format!(
+        "  {label:<12} {n:>6}   allowed {:>6} ({:>6})   asked {:>6} ({:>6})   blocked {:>5} ({:>6})",
+        t.allow,
+        pct(t.allow, n),
+        t.ask,
+        pct(t.ask, n),
+        t.deny,
+        pct(t.deny, n)
+    )
+}
+
+pub fn report(calls: &[Call], name: &str, s: &Scored, examples: bool) -> String {
+    let mut out = String::new();
+    let sessions: HashSet<_> = calls.iter().map(|c| (c.source, &c.session)).collect();
+    let mut by_source: BTreeMap<&str, usize> = BTreeMap::new();
+    for c in calls {
+        *by_source.entry(c.source).or_default() += 1;
+    }
+    let sources = by_source
+        .iter()
+        .map(|(k, v)| format!("{k} {v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    out.push_str(&format!(
+        "Replayed {} tool calls from {} sessions ({sources}) through {name}.\nNothing was run and nothing was written to the audit log.\n\n",
+        calls.len(),
+        sessions.len()
+    ));
+    out.push_str(&tally_line("all calls", s.all));
+    out.push('\n');
+    out.push_str(&tally_line("shell calls", s.shell));
+    out.push_str("\n\nWhich rules decided, most used first:\n");
+    let mut rules: Vec<_> = s.by_rule.iter().collect();
+    rules.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(b.0)));
+    for (rule, (d, n, first)) in rules {
+        out.push_str(&format!("  {:<6} {:>6}  {rule}", d.as_str(), n));
+        if examples {
+            out.push_str(&format!("   e.g. {}", crate::util::one_line(first, 70)));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "openpet-replay-{name}-{}",
+            crate::util::now_unix_ms()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn reads_claude_tool_calls_once() {
+        let root = tmp("claude");
+        let dir = root.join("projects").join("p");
+        fs::create_dir_all(&dir).unwrap();
+        let line = r#"{"type":"assistant","sessionId":"s1","cwd":"/w","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}}"#;
+        // The same message logged twice counts once.
+        fs::write(dir.join("a.jsonl"), format!("{line}\n{line}\n")).unwrap();
+        let calls = read_claude(&root, 3650);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].subject, "cargo test");
+        assert_eq!(calls[0].cwd, "/w");
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn reads_codex_function_calls() {
+        let root = tmp("codex");
+        let dir = root.join("sessions").join("2026");
+        fs::create_dir_all(&dir).unwrap();
+        let text = [
+            r#"{"type":"session_meta","payload":{"cwd":"/w"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"git\",\"status\"]}"}}"#,
+        ]
+        .join("\n");
+        fs::write(dir.join("r.jsonl"), text).unwrap();
+        let calls = read_codex(&root, 3650);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "shell");
+        assert_eq!(calls[0].subject, "git status");
+        assert_eq!(calls[0].cwd, "/w");
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn scores_with_the_policy() {
+        let calls = vec![
+            Call {
+                source: "file",
+                session: "s".into(),
+                cwd: "/w".into(),
+                tool: "Bash".into(),
+                subject: "cargo test".into(),
+            },
+            Call {
+                source: "file",
+                session: "s".into(),
+                cwd: "/w".into(),
+                tool: "Bash".into(),
+                subject: "git push origin main".into(),
+            },
+            Call {
+                source: "file",
+                session: "s".into(),
+                cwd: "/w".into(),
+                tool: "Read".into(),
+                subject: "/w/README.md".into(),
+            },
+        ];
+        let s = score(&Policy::builtin(), &calls);
+        assert_eq!((s.all.allow, s.all.ask, s.all.deny), (2, 1, 0));
+        assert_eq!(s.shell.total(), 2);
+        assert_eq!(s.by_rule["publish"].1, 1);
+    }
+}
