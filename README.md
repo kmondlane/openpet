@@ -71,7 +71,7 @@ claude                     # your pet appears under the prompt
 `openpet install` adds three things to the settings file: the guard
 (`PreToolUse`), the pet's reactions (`PostToolUse`) and the pet's status line.
 It keeps everything else in the file, including your own hooks, and copies the
-old file to `settings.local.json.openpet-backup` first. Running it again only
+old file to `~/.openpet/backups/` first, outside the project so git never sees it. Running it again only
 refreshes openpet's entries. If the file isn't valid JSON, it stops and changes
 nothing. If you already have a status line, it keeps yours and tells you; add
 `--replace-statusline` to show the pet there instead.
