@@ -107,7 +107,9 @@ The trusted part is small on purpose: `src/guard.rs`, `src/policy.rs` and
 
 The invariants in the threat model are pinned: each one names the code that keeps
 it, a check that runs on every pull request, and a change that must turn that
-check red. A PR that breaks a promise fails CI with the promise in plain words.
+check red. A PR that breaks one of those checks fails CI, and the report names
+the promise in plain words. A PR that edits the checks themselves is flagged for
+a closer look, and the base branch's checks still run against it.
 
 ```sh
 python3 .claude/skills/pinning-invariants/scripts/pin.py check    # do they hold?

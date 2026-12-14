@@ -20,11 +20,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Pinned invariants
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          base="${{ github.base_ref }}"
-          if [ -n "$base" ]; then
-            python3 -I .claude/skills/pinning-invariants/scripts/pin.py check --base "origin/$base" --summary "$GITHUB_STEP_SUMMARY"
+          # On a PR, run the base branch's copy of the checker, so a PR can't
+          # weaken the checker it is judged by. pin.py also reruns the base
+          # branch's checks against the PR's code.
+          pin=.claude/skills/pinning-invariants/scripts/pin.py
+          if [ -n "$BASE_REF" ]; then
+            if git show "origin/$BASE_REF:$pin" > "$RUNNER_TEMP/pin.py" 2>/dev/null; then pin="$RUNNER_TEMP/pin.py"; fi
+            python3 -I "$pin" check --base "origin/$BASE_REF" --summary "$GITHUB_STEP_SUMMARY"
           else
-            python3 -I .claude/skills/pinning-invariants/scripts/pin.py check --summary "$GITHUB_STEP_SUMMARY"
+            python3 -I "$pin" check --summary "$GITHUB_STEP_SUMMARY"
           fi

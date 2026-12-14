@@ -24,21 +24,22 @@ the trusted code.
 
 1. **The agent can't do what the policy denies**, whatever text it read: fetched
    code, secrets, wallet keys, `rm -rf`, sending files out, editing hook
-   settings, touching `~/.openpet`. *Enforced by INV-1.*
+   settings, touching `~/.openpet`. *Checked by INV-1.*
 2. **Every attempted call is on the record before it runs.** If the record can't
    be written (locked, unreadable, policy broken), the guard exits 2 and the
-   agent's call is blocked. *Enforced by INV-2.*
+   agent's call is blocked. *Checked by INV-2.*
 3. **Nobody can change the record without it showing.** Editing, inserting,
    moving or deleting an entry breaks the HMAC chain at that line. Cutting the
    end off is caught against a head you kept (`verify --expect`) or that
-   `openpet watch` has already seen. *Enforced by INV-3.*
+   `openpet watch` has already seen. *Checked by INV-3.*
 4. **Only the guard writes the record.** The screen, lens and pet only read it,
-   which keeps the trusted code small. *Enforced by INV-4.*
+   which keeps the trusted code small. *Checked by INV-4.*
 
-Each "Enforced by" points at [`invariants.toml`](invariants.toml): the code that
+Each "Checked by" points at [`invariants.toml`](invariants.toml): the code that
 keeps the promise, a check that runs in CI, and a change that must make that check
-fail. `python3 .claude/skills/pinning-invariants/scripts/pin.py verify` proves
-every check can go red.
+fail. `python3 .claude/skills/pinning-invariants/scripts/pin.py verify` shows
+each check going red against that change. A check covers the cases it tests, not
+every way the promise could break.
 
 ## Remove a box
 
@@ -81,5 +82,13 @@ every check can go red.
 - **Codex can't ask.** openpet's "ask" leaves the call to Codex's own approvals.
 - **Write/Edit content isn't checked**, only the path. A file the agent writes
   can later be run by an allowed command.
+- **A custom home isn't protected by name.** The protect-openpet rule matches
+  `~/.openpet`. With `--home` or `OPENPET_HOME` set somewhere else, a Write to
+  that folder's `key` or `audit.jsonl` gets *ask*, not *deny*. INV-1 only tests
+  the default path.
+- **INV-4 is a text search.** It catches the plain ways to call the log writer
+  (`audit::append`, a grouped import, a call to `judge`), not an alias or a
+  direct `fs::write` to the log path. `demo.rs` is allowed because the scripted
+  demo calls `judge` on purpose.
 - **Not tested on a live Claude Code or Codex session yet** in this repo's CI;
   the hook input and output follow the published hook docs and are unit-tested.

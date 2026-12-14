@@ -10,9 +10,13 @@ call Bash '{"command":"git push"}' >/dev/null
 n="$(wc -l <"$HOME_DIR/audit.jsonl" | tr -d ' ')"
 [ "$n" = 4 ] || fail "4 calls attempted, $n on the record"
 
-# Make the log impossible to write: the guard must block (exit 2), not wave it through.
+# Make the log impossible to write: the guard must block with exit 2, the only
+# exit code Claude Code treats as "blocked". Any other failure lets the call run.
 rm "$HOME_DIR/audit.jsonl" && mkdir "$HOME_DIR/audit.jsonl"
-if call Bash '{"command":"cargo test"}' >/dev/null 2>&1; then
-  fail "log could not be written, but the call was not blocked"
-fi
+set +e
+call Bash '{"command":"cargo test"}' >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = 2 ] || fail "log could not be written, and the guard exited $rc instead of 2 (not blocked)"
+[ -z "$(ls -A "$HOME_DIR/audit.jsonl")" ] || fail "something was written where the log should be"
 echo "ok: 4 of 4 calls recorded; unwritable log blocks the call"
