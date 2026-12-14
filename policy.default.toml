@@ -22,6 +22,13 @@ patterns = ['\.openpet', 'OPENPET_HOME']
 reason = "The audit log, key and policy are off-limits to the agent."
 
 [[rule]]
+id = "pet-controls"
+decision = "deny"
+tools = ["Bash", "PowerShell", "exec_command", "shell"]
+patterns = ['\bopenpet(\.exe)?"?\s+(off|mute|rename)\b']
+reason = "Only you can hide, mute or rename your pet."
+
+[[rule]]
 id = "protect-hooks"
 decision = "deny"
 tools = ["Write", "Edit", "MultiEdit", "Bash", "PowerShell", "apply_patch", "exec_command", "shell"]

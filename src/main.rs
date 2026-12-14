@@ -1,4 +1,5 @@
 mod audit;
+mod companion;
 mod demo;
 mod guard;
 mod lens;
@@ -24,7 +25,16 @@ USAGE
                              Check the audit chain (exit 1 if broken)
   openpet demo [--fast] [--no-tamper]
                              Play a prompt-injected agent through the guard
-  openpet statusline         One line for Claude Code's status line
+  openpet statusline         Your pet beside Claude Code's prompt: an animated
+                             sprite, a speech bubble when something happens,
+                             its name and the guard's counts
+  openpet card               Your pet's card: name, rarity, look, stats
+  openpet pet                Pet it (hearts for a moment)
+  openpet mute | unmute      Hide or show its speech bubble
+  openpet off | on           Hide or show the pet (the guard keeps running)
+  openpet rename NAME        Give it a name of your own (1 to 14 letters)
+  openpet react              PostToolUse hook: lets the pet react to failed
+                             commands and test runs; never blocks
   openpet hooks [claude|codex]
                              Print the hook settings to paste
   openpet policy             Print the built-in policy
@@ -93,41 +103,124 @@ fn hooks(agent: &str) -> String {
     } else {
         let status =
             serde_json::to_string(&format!("\"{}\" statusline", exe.replace('\\', "/"))).unwrap();
+        let react =
+            serde_json::to_string(&format!("\"{}\" react", exe.replace('\\', "/"))).unwrap();
         format!(
-            "// ~/.claude/settings.json (all projects) or .claude/settings.json (one project)\n{{\n  \"hooks\": {{\n    \"PreToolUse\": [\n      {{ \"matcher\": \"*\", \"hooks\": [ {{ \"type\": \"command\", \"command\": {cmd_json}, \"timeout\": 10 }} ] }}\n    ]\n  }},\n  \"statusLine\": {{ \"type\": \"command\", \"command\": {status} }}\n}}\n"
+            "// ~/.claude/settings.json (all projects) or .claude/settings.json (one project)\n{{\n  \"hooks\": {{\n    \"PreToolUse\": [\n      {{ \"matcher\": \"*\", \"hooks\": [ {{ \"type\": \"command\", \"command\": {cmd_json}, \"timeout\": 10 }} ] }}\n    ],\n    \"PostToolUse\": [\n      {{ \"matcher\": \"*\", \"hooks\": [ {{ \"type\": \"command\", \"command\": {react}, \"timeout\": 5 }} ] }}\n    ]\n  }},\n  \"statusLine\": {{ \"type\": \"command\", \"command\": {status}, \"refreshInterval\": 1 }}\n}}\n"
         )
     }
 }
 
 fn statusline(paths: &Paths) -> i32 {
-    // Claude Code pipes its session JSON in; openpet doesn't need it.
+    // Claude Code pipes its session JSON in; the pet doesn't need it.
     if !std::io::stdin().is_terminal() {
         let mut sink = Vec::new();
         let _ = std::io::stdin().take(1 << 20).read_to_end(&mut sink);
     }
     let r = audit::verify(paths);
     let last = r.entries.last();
-    let age = last
-        .and_then(|e| util::parse_rfc3339_ms(&e.ts))
-        .map(|t| util::now_unix_ms().saturating_sub(t) as f64 / 1000.0)
+    let now = util::now_unix_ms();
+    let last_ms = last.and_then(|e| util::parse_rfc3339_ms(&e.ts));
+    let age = last_ms
+        .map(|t| now.saturating_sub(t) as f64 / 1000.0)
         .unwrap_or(f64::MAX);
     let mood = pet::mood(last, age, !r.intact());
-    let chain = if r.intact() {
-        "✓".to_string()
-    } else {
-        "✗ log broken".to_string()
-    };
-    let mut line = format!(
-        "{} openpet {chain} · {} ok · {} asked · {} blocked",
-        mood.face(),
-        r.counts.allow,
-        r.counts.ask,
-        r.counts.deny
+    let chain = if r.intact() { "✓" } else { "✗ log broken" };
+    let summary = format!(
+        "{chain} · {} ok · {} asked · {} blocked",
+        r.counts.allow, r.counts.ask, r.counts.deny
     );
-    if let Some(e) = last.filter(|e| e.decision == audit::Decision::Deny && age < 120.0) {
-        line.push_str(&format!(" · stopped {} ({})", e.tool, e.rule));
+    let soul = companion::load_or_hatch(paths);
+    let bones = companion::bones(&soul.seed);
+    let tamper = r
+        .broken
+        .as_ref()
+        .map(|b| format!("Line {}: {}.", b.line, b.why));
+    let reaction = companion::read_reaction(paths);
+    let event = companion::current_event(
+        last,
+        last_ms,
+        reaction.as_ref(),
+        tamper.as_deref(),
+        soul.petted_at,
+        now,
+    );
+    let cols = std::env::var("COLUMNS")
+        .ok()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(80);
+    let color = std::env::var_os("NO_COLOR").is_none();
+    let mood = companion::mood_for(event.as_ref(), mood);
+    let rows = companion::render(&companion::Status {
+        bones: &bones,
+        soul: &soul,
+        mood,
+        event,
+        summary,
+        frame: (now / 1000) as u64,
+        cols,
+        color,
+    });
+    for row in rows {
+        println!("{row}");
     }
-    println!("{line}");
+    0
+}
+
+fn pet_command(paths: &Paths, cmd: &str, rest: &[String]) -> i32 {
+    let mut soul = companion::load_or_hatch(paths);
+    let bones = companion::bones(&soul.seed);
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let name = companion::name_of(&soul, &bones);
+    let msg = match cmd {
+        "card" => {
+            for l in companion::card(&soul, &bones, color) {
+                println!("{l}");
+            }
+            return 0;
+        }
+        "pet" => {
+            soul.petted_at = util::now_unix_ms();
+            for l in companion::sprite(&bones, pet::Mood::Content, 0, true) {
+                println!("{l}");
+            }
+            companion::say(&companion::Event::Petted, &bones, &name)
+        }
+        "mute" => {
+            soul.muted = true;
+            format!("{name} will keep quiet. `openpet unmute` brings the bubble back.")
+        }
+        "unmute" => {
+            soul.muted = false;
+            format!("{name} will speak up again.")
+        }
+        "off" => {
+            soul.hidden = true;
+            format!(
+                "{name} is hidden from the status line. The guard still runs. `openpet on` brings it back."
+            )
+        }
+        "on" => {
+            soul.hidden = false;
+            format!("{name} is back beside your prompt.")
+        }
+        "rename" => {
+            let new = rest.join(" ").trim().to_string();
+            let n = new.chars().count();
+            if n == 0 || n > 14 || new.chars().any(|c| c.is_control()) {
+                eprintln!("openpet: a name is 1 to 14 characters, like `openpet rename Spike`.");
+                return 2;
+            }
+            soul.name = Some(new.clone());
+            format!("{name} is now called {new}.")
+        }
+        _ => unreachable!(),
+    };
+    if let Err(e) = companion::save_soul(paths, &soul) {
+        eprintln!("openpet: couldn't save your pet: {e}");
+        return 1;
+    }
+    println!("{msg}");
     0
 }
 
@@ -287,6 +380,15 @@ fn main() {
             !flag(&args.rest, "--no-tamper"),
         ),
         "statusline" => statusline(&paths),
+        "card" | "pet" | "mute" | "unmute" | "off" | "on" | "rename" => {
+            pet_command(&paths, &args.cmd, &args.rest)
+        }
+        "react" => {
+            let mut raw = String::new();
+            let _ = std::io::stdin().take(4 << 20).read_to_string(&mut raw);
+            companion::react_hook(&paths, &raw);
+            0
+        }
         "hooks" => {
             let agent = args.rest.first().map(String::as_str).unwrap_or("claude");
             print!("{}", hooks(agent));
