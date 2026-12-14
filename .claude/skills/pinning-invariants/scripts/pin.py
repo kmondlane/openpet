@@ -332,8 +332,7 @@ def cmd_map(args) -> int:
 
 
 def main() -> int:
-    # The report uses emoji. On a Windows console or pipe that defaults to a
-    # legacy code page (cp1252), printing them raised UnicodeEncodeError.
+    # Windows consoles default to a legacy code page that can't print the report's symbols.
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
