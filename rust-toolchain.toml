@@ -1,0 +1,6 @@
+# The locked dependencies (ratatui, time) need Rust 1.88. Pinning it here
+# means `cargo build` picks 1.88 even when the machine's default is older,
+# and CI builds with the same version.
+[toolchain]
+channel = "1.88.0"
+components = ["rustfmt", "clippy"]

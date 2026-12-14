@@ -46,7 +46,7 @@ COULD_NOT_RUN = 3
 # ---------------------------------------------------------------- helpers
 
 def git(root: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def repo_root() -> Path:
@@ -68,7 +68,7 @@ def parse(text: str, where: str) -> list[dict]:
 
 
 def load(path: Path) -> list[dict]:
-    return parse(path.read_text(), str(path))
+    return parse(path.read_text(encoding="utf-8"), str(path))
 
 
 def code_files(root: Path, exempt: set[str]):
@@ -88,7 +88,7 @@ def run_check(inv: dict, root: Path, env: dict | None = None, exempt: set[str] |
     c = inv["check"]
     kind = c.get("kind")
     if kind == "cmd":
-        p = subprocess.run(c["run"], shell=True, cwd=root, capture_output=True, text=True, env=env)
+        p = subprocess.run(c["run"], shell=True, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
         out = (p.stdout + p.stderr).strip().splitlines()
         detail = out[-1] if out else f"exit {p.returncode}"
         if p.returncode == 0:
@@ -100,7 +100,7 @@ def run_check(inv: dict, root: Path, env: dict | None = None, exempt: set[str] |
         hits = []
         for f, rel in code_files(root, (exempt or set()) | allowed):
             try:
-                for n, line in enumerate(f.read_text(errors="replace").splitlines(), 1):
+                for n, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
                     if rx.search(line):
                         hits.append(f"{rel}:{n}")
             except OSError:
@@ -111,7 +111,7 @@ def run_check(inv: dict, root: Path, env: dict | None = None, exempt: set[str] |
     if kind == "semgrep":
         if not shutil.which("semgrep"):
             return "error", "semgrep is not installed"
-        p = subprocess.run(["semgrep", "--error", "--quiet", "--config", c["rule"], "."], cwd=root, capture_output=True, text=True)
+        p = subprocess.run(["semgrep", "--error", "--quiet", "--config", c["rule"], "."], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
         return ("pass" if p.returncode == 0 else "fail"), (p.stdout.strip().splitlines() or ["clean"])[-1]
     if kind == "manual":
         return "error", "manual check: not pinned"
@@ -126,7 +126,7 @@ def resolve_anchor(root: Path, a: dict) -> tuple[str, bool]:
         return f"{a['file']} (FILE MISSING)", False
     if not sym:
         return a["file"], True
-    for n, line in enumerate(f.read_text(errors="replace").splitlines(), 1):
+    for n, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         if sym in line:
             return f"{a['file']}:{n}", True
     return f"{a['file']} (symbol '{sym}' NOT FOUND)", False
@@ -146,14 +146,14 @@ def apply_mutation(inv: dict, root: Path) -> str | None:
     f = root / m["file"]
     if "append" in m:
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text((f.read_text() if f.exists() else "") + m["append"])
+        f.write_text((f.read_text(encoding="utf-8") if f.exists() else "") + m["append"], encoding="utf-8")
         return None
     if "find" not in m or "replace" not in m:
         return "mutation needs find and replace, or append"
-    text = f.read_text() if f.exists() else ""
+    text = f.read_text(encoding="utf-8") if f.exists() else ""
     if m["find"] not in text:
         return f"mutation text not found in {m['file']} (update the mutation)"
-    f.write_text(text.replace(m["find"], m["replace"], 1))
+    f.write_text(text.replace(m["find"], m["replace"], 1), encoding="utf-8")
     return None
 
 
@@ -171,7 +171,7 @@ def base_copy(root: Path, base: str, rel_file: str, tmp: Path) -> tuple[Path, li
         dest = scratch / path
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(blob.stdout)
-    (scratch / rel_file).write_text(shown.stdout)
+    (scratch / rel_file).write_text(shown.stdout, encoding="utf-8")
     return scratch, parse(shown.stdout, f"{base}:{rel_file}")
 
 
@@ -251,7 +251,7 @@ def cmd_check(args) -> int:
     report = "\n".join(lines)
     print(report)
     if args.summary:
-        with open(args.summary, "a") as fh:
+        with open(args.summary, "a", encoding="utf-8") as fh:
             fh.write(report + "\n")
     return 1 if failed else 0
 
@@ -319,7 +319,7 @@ def cmd_map(args) -> int:
             if rel.startswith((".claude/", "pins/", "tests/")) or "/tests/" in rel:
                 continue
             try:
-                n = sum(1 for line in f.read_text(errors="replace").splitlines() if rx.search(line))
+                n = sum(1 for line in f.read_text(encoding="utf-8", errors="replace").splitlines() if rx.search(line))
             except OSError:
                 continue
             if n:
@@ -332,6 +332,11 @@ def cmd_map(args) -> int:
 
 
 def main() -> int:
+    # The report uses emoji. On a Windows console or pipe that defaults to a
+    # legacy code page (cp1252), printing them raised UnicodeEncodeError.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     m = sub.add_parser("map")

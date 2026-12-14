@@ -14,6 +14,9 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo run --release -- demo --fast
+      - name: pin.py survives a non-UTF-8 console
+        # PYTHONIOENCODING is ignored under -I, so run without it here.
+        run: PYTHONIOENCODING=cp1252 python3 .claude/skills/pinning-invariants/scripts/pin.py check
   promises:
     runs-on: ubuntu-latest
     steps:
@@ -35,3 +38,19 @@ jobs:
           else
             python3 -I "$pin" check --summary "$GITHUB_STEP_SUMMARY"
           fi
+  windows:
+    # Kris builds and runs openpet on Windows. This job catches what Linux
+    # doesn't: an old default Rust, and Python printing to a cp1252 pipe.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustc --version
+      - run: cargo test --locked
+      - run: cargo run --release --locked -- demo --fast
+      - name: Pinned invariants (default Windows console encoding)
+        shell: bash
+        run: |
+          python -c "import sys; print('stdout encoding:', sys.stdout.encoding)"
+          python -I .claude/skills/pinning-invariants/scripts/pin.py check

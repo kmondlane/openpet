@@ -3,6 +3,7 @@ description = "A pet that watches your coding agent: a policy guard, a tamper-ev
 name = "openpet"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 
 [dependencies]
 getrandom = "0.4.4"
