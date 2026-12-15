@@ -232,6 +232,18 @@ mod tests {
             d("Bash", "echo hi > ~/.openpet/audit.jsonl").0,
             Decision::Deny
         );
+        assert_eq!(d("Bash", "rm -rf ~/.openpet").0, Decision::Deny);
+        assert_eq!(d("Bash", "ls ~/.openpet*").0, Decision::Deny);
+        assert_eq!(
+            d("PowerShell", r"Remove-Item C:\Users\k\.openpet\backups\x").0,
+            Decision::Deny
+        );
+        // A backup left by openpet 0.1 sits next to the settings file. Its name
+        // is not the protected folder, so cleaning it up should not trip the rule.
+        assert_ne!(
+            d("Bash", "rm .claude/settings.local.json.openpet-backup").1,
+            "protect-openpet"
+        );
         assert_eq!(d("Read", "/home/kris/proj/.env").0, Decision::Deny);
         assert_eq!(d("Bash", "cat wallet/seed_phrase.txt").0, Decision::Deny);
         assert_eq!(
