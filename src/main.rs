@@ -1,6 +1,7 @@
 mod audit;
 mod companion;
 mod demo;
+mod doctor;
 mod guard;
 mod install;
 mod lens;
@@ -44,6 +45,8 @@ USAGE
                              Claude default: .claude/settings.local.json here
   openpet uninstall [same options]
                              Take openpet's hooks back out
+  openpet doctor [--dir DIR]  Check the install: policy, log, pet, and which
+                             settings files run openpet (reads only)
   openpet hooks [claude|codex]
                              Print the hook settings as JSON
   openpet policy             Print the built-in policy
@@ -437,6 +440,13 @@ fn main() {
             eprintln!("{where_}");
             print!("{json}");
             0
+        }
+        "doctor" => {
+            let dir = match value(&args.rest, "--dir") {
+                Some(d) => PathBuf::from(d),
+                None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            };
+            doctor::run(&paths, &dir)
         }
         "install" | "uninstall" => {
             let exe = std::env::current_exe()
