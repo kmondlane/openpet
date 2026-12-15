@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.2.0 (not tagged yet)
+## Unreleased
+
+- The guard no longer blocks deleting `settings.local.json.openpet-backup`, the backup that openpet 0.1 left next to your settings. The `~/.openpet` folder stays off-limits.
+
+## 0.2.0
 
 See [docs/release-notes/v0.2.0.md](docs/release-notes/v0.2.0.md).
 
