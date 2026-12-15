@@ -1,4 +1,5 @@
 [package]
+license = "MIT"
 description = "A pet that watches your coding agent: a policy guard, a tamper-evident log and a terminal lens"
 name = "openpet"
 version = "0.2.0"
