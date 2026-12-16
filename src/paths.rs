@@ -43,6 +43,10 @@ impl Paths {
     pub fn anchor(&self) -> PathBuf {
         self.home.join("anchor")
     }
+    /// Tool calls the react hook saw finish, per session.
+    pub fn seen(&self) -> PathBuf {
+        self.home.join("seen.json")
+    }
 }
 
 pub fn claude_dir() -> PathBuf {
