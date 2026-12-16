@@ -27,6 +27,10 @@
 # A command that chains, redirects, expands a wildcard or variable, or uses an
 # option that isn't listed doesn't match, so `default` applies.
 #
+# `except` (ask and deny rules) lists regular expressions for commands the rule
+# leaves alone. One has to match the whole command line, so nothing can be added
+# to it, and it only counts for the agent's own shell. Other rules still apply.
+#
 # openpet's own folder and the agent's hook settings are always off-limits,
 # whatever this file says.
 
@@ -60,6 +64,11 @@ id = "protect-hooks"
 decision = "deny"
 tools = ["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch", "@shell", "@mcp"]
 patterns = ['\.claude[\\/]settings(\.local)?\.json', '\.codex[\\/](hooks\.json|config\.toml)', 'disableAllHooks']
+# Deleting the backup that openpet 0.1 left beside the settings file, and only that.
+except = [
+  '''(?:rm|unlink|del|Remove-Item)(?: -f| -Force)? (?:[\w:/\\.~][\w:/\\.~-]*)?\.claude[\\/]settings\.local\.json\.openpet-backup''',
+  '''(?:rm|unlink|del|Remove-Item)(?: -f| -Force)? ["'](?:[\w:/\\.~][\w:/\\.~ -]*)?\.claude[\\/]settings\.local\.json\.openpet-backup["']''',
+]
 reason = "Changing the hook settings would switch openpet off."
 
 [[rule]]

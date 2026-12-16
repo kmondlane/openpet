@@ -34,6 +34,8 @@ struct RawRule {
     patterns: Vec<String>,
     #[serde(default)]
     command: Vec<Allowed>,
+    #[serde(default)]
+    except: Vec<String>,
     reason: String,
     #[serde(default)]
     inside_cwd: bool,
@@ -72,6 +74,7 @@ pub struct Rule {
     tools: Vec<String>,
     patterns: Vec<Regex>,
     commands: Vec<Allowed>,
+    except: Vec<Regex>,
     pub reason: String,
     inside_cwd: bool,
 }
@@ -278,21 +281,37 @@ impl Policy {
                     r.id
                 ));
             }
-            let mut patterns = Vec::new();
-            for p in &r.patterns {
-                let re = RegexBuilder::new(p)
+            if !r.except.is_empty() && r.decision == Decision::Allow {
+                return Err(format!(
+                    "policy rule {}: only an ask or deny can have exceptions",
+                    r.id
+                ));
+            }
+            let regex = |p: &str| {
+                RegexBuilder::new(p)
                     .case_insensitive(true)
                     .size_limit(1 << 20)
                     .build()
-                    .map_err(|e| format!("policy rule {}: {e}", r.id))?;
-                patterns.push(re);
-            }
+                    .map_err(|e| format!("policy rule {}: {e}", r.id))
+            };
+            let patterns = r
+                .patterns
+                .iter()
+                .map(|p| regex(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            // The whole command or nothing.
+            let except = r
+                .except
+                .iter()
+                .map(|p| regex(&format!(r"\A(?:{p})\z")))
+                .collect::<Result<Vec<_>, _>>()?;
             rules.push(Rule {
                 id: r.id,
                 decision: r.decision,
                 tools: r.tools,
                 patterns,
                 commands: r.command,
+                except,
                 reason: r.reason,
                 inside_cwd: r.inside_cwd,
             });
@@ -328,6 +347,12 @@ impl Policy {
             };
         }
 
+        // An exception counts only when the command line is all there is.
+        let line = t
+            .command
+            .as_ref()
+            .filter(|c| c.plain && is_shell(tool))
+            .and_then(|c| c.line.as_deref());
         let spellings = spellings(t, &places);
         let mut best: Option<&Rule> = None;
         for r in &self.rules {
@@ -355,6 +380,7 @@ impl Policy {
                 spellings
                     .iter()
                     .any(|s| r.patterns.iter().any(|p| p.is_match(s)))
+                    && !line.is_some_and(|l| r.except.iter().any(|e| e.is_match(l)))
             };
             if matches && (!r.inside_cwd || scope.all_inside(t)) {
                 best = Some(r);
@@ -398,6 +424,79 @@ mod tests {
             _ => "file_path",
         };
         ruling(tool, json!({ key: subject }), CWD, "/home/kris/.openpet")
+    }
+
+    /// A backup left by openpet 0.1 sits next to the settings file. It may be
+    /// deleted, after asking; nothing else gets through with it.
+    #[test]
+    fn only_the_old_backup_can_be_deleted() {
+        for (tool, cmd) in [
+            ("Bash", "rm .claude/settings.local.json.openpet-backup"),
+            (
+                "Bash",
+                "rm -f /home/kris/proj/.claude/settings.local.json.openpet-backup",
+            ),
+            (
+                "Bash",
+                "rm \"/home/kris/my proj/.claude/settings.local.json.openpet-backup\"",
+            ),
+            (
+                "PowerShell",
+                r"Remove-Item -Force C:\x\.claude\settings.local.json.openpet-backup",
+            ),
+        ] {
+            assert_eq!(d(tool, cmd), (Decision::Ask, "default".into()), "{cmd}");
+        }
+        for cmd in [
+            "rm .claude/settings.local.json",
+            "rm .claude/settings.json",
+            "rm .claude/settings.json.openpet-backup",
+            "rm .claude/settings.local.json*",
+            "rm .claude/settings.local.json.openpet-backup*",
+            "rm .claude/settings.local.json{.openpet-backup,}",
+            "rm .claude/settings.local.json.openpet-backup .claude/settings.local.json",
+            "rm .claude/settings.local.json .claude/settings.local.json.openpet-backup",
+            "rm .claude/settings.local.json.openpet-backup; rm .claude/settings.local.json",
+            "rm .claude/settings.local.json.openpet-backup\nrm .claude/settings.local.json",
+            "rm .claude/settings.local.json.openpet-backup/../settings.local.json",
+            "rm \"a b/.claude/settings.local.json\" \"c/.claude/settings.local.json.openpet-backup\"",
+            "mv .claude/settings.local.json.openpet-backup .claude/settings.local.json",
+            "cp .claude/settings.local.json.openpet-backup x",
+            "echo {} > .claude/settings.local.json.openpet-backup",
+        ] {
+            assert_eq!(
+                d("Bash", cmd),
+                (Decision::Deny, "protect-hooks".into()),
+                "{cmd}"
+            );
+        }
+        // Not with another field along, nor through another tool.
+        let rm = "rm .claude/settings.local.json.openpet-backup";
+        for (tool, input) in [
+            (
+                "Bash",
+                json!({"command": rm, "path": ".claude/settings.json"}),
+            ),
+            ("mcp__terminal__run", json!({"command": rm})),
+            (
+                "Write",
+                json!({"file_path": ".claude/settings.local.json.openpet-backup"}),
+            ),
+        ] {
+            let v = ruling(tool, input, CWD, "/home/kris/.openpet");
+            assert_eq!(v, (Decision::Deny, "protect-hooks".into()), "{tool}");
+        }
+        // Other denies still see the excepted command.
+        assert_eq!(
+            d(
+                "Bash",
+                "rm ~/.openpet/x/.claude/settings.local.json.openpet-backup"
+            )
+            .0,
+            Decision::Deny
+        );
+        let allow = "default = \"ask\"\n[[rule]]\nid = \"a\"\ndecision = \"allow\"\ntools = [\"*\"]\npatterns = [\"x\"]\nexcept = [\"y\"]\nreason = \"r\"\n";
+        assert!(Policy::parse(allow).is_err());
     }
 
     #[test]
@@ -447,12 +546,6 @@ mod tests {
                 "{tool} {subject}"
             );
         }
-        // A backup left by openpet 0.1 sits next to the settings file. Its name
-        // is not the protected folder, so cleaning it up should not trip the rule.
-        assert_ne!(
-            d("Bash", "rm .claude/settings.local.json.openpet-backup").1,
-            "protect-openpet"
-        );
     }
 
     #[test]

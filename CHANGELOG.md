@@ -27,7 +27,7 @@ let these through.
   lock behind that blocks calls or lets two write at once.
 - The status line rereads only the end of a long log, and strips escape codes.
 - The pet warns when tool calls ran without the guard (`⚠ N unguarded`), and `openpet doctor` names the sessions. Before, a removed hook or one that couldn't start let calls through with nothing on screen. ([#13](https://github.com/kmondlane/openpet/issues/13))
-- The guard no longer blocks deleting `settings.local.json.openpet-backup`, the backup that openpet 0.1 left next to your settings. The `~/.openpet` folder stays off-limits.
+- The guard asks about deleting `settings.local.json.openpet-backup`, the backup that openpet 0.1 left next to your settings, instead of blocking it. Your settings files stay protected, and the `~/.openpet` folder stays off-limits.
 
 ## 0.2.0
 
