@@ -4,7 +4,8 @@
 //! The merge only touches openpet's own entries. Other hooks, a status line
 //! that isn't openpet's, and every other setting are left as they were. A file
 //! that isn't valid JSON is never overwritten. Before a file is changed, its old
-//! contents are copied next to it as `<name>.openpet-backup`.
+//! contents are copied to `~/.openpet/backups/`, outside the project (so git
+//! never sees it) and in the folder the policy keeps the agent out of.
 
 use crate::paths;
 use serde_json::{Map, Value, json};
@@ -186,6 +187,8 @@ fn statusline_cmd(root: &Map<String, Value>) -> Option<String> {
 #[derive(Debug)]
 pub struct Plan {
     pub path: PathBuf,
+    /// Where the old file is copied before it is replaced.
+    pub backup: PathBuf,
     pub before: Option<String>,
     pub after: Option<String>,
     pub notes: Vec<String>,
@@ -267,6 +270,7 @@ pub fn plan_install(o: &Opts) -> Result<Plan, String> {
     }
     let after = render(&root);
     Ok(Plan {
+        backup: backup_path(&path),
         path,
         before,
         after: Some(after),
@@ -290,6 +294,7 @@ pub fn plan_uninstall(o: &Opts) -> Result<Plan, String> {
         Some(render(&root))
     };
     Ok(Plan {
+        backup: backup_path(&path),
         path,
         before,
         after,
@@ -309,8 +314,11 @@ pub fn apply(p: &Plan) -> Result<bool, String> {
     let dir = p.path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     if let Some(before) = &p.before {
-        let bak = backup_path(&p.path);
-        fs::write(&bak, before).map_err(|e| format!("can't write {}: {e}", bak.display()))?;
+        let bak = &p.backup;
+        if let Some(d) = bak.parent() {
+            fs::create_dir_all(d).map_err(|e| format!("can't create {}: {e}", d.display()))?;
+        }
+        fs::write(bak, before).map_err(|e| format!("can't write {}: {e}", bak.display()))?;
     }
     let tmp = p.path.with_extension("json.openpet-tmp");
     fs::write(&tmp, after).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
@@ -321,10 +329,22 @@ pub fn apply(p: &Plan) -> Result<bool, String> {
     Ok(true)
 }
 
+/// `~/.openpet/backups/<time>-<path with separators as _>`, e.g.
+/// `20261214T221500-C_Users_kris_proj_.claude_settings.local.json`.
 pub fn backup_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".openpet-backup");
-    path.with_file_name(name)
+    let flat: String = path
+        .display()
+        .to_string()
+        .chars()
+        .filter(|c| *c != ':')
+        .map(|c| if matches!(c, '/' | '\\') { '_' } else { c })
+        .collect::<String>()
+        .trim_start_matches('_')
+        .to_string();
+    let ts = crate::util::now_unix_ms();
+    paths::openpet_home()
+        .join("backups")
+        .join(format!("{ts}-{flat}"))
 }
 
 /// `openpet install` / `openpet uninstall`. Returns the exit code.
@@ -371,7 +391,7 @@ pub fn run(cmd: &str, rest: &[String], exe: String, home: PathBuf) -> i32 {
             };
             println!("{}: {what}", plan.path.display());
             if changed && plan.before.is_some() {
-                println!("old copy: {}", backup_path(&plan.path).display());
+                println!("old copy: {}", plan.backup.display());
             }
             if cmd == "install" && o.agent == Agent::Claude {
                 println!(
@@ -420,6 +440,25 @@ mod tests {
         d
     }
 
+    /// Keep test backups in the test's folder, not the real ~/.openpet.
+    fn in_dir(mut p: Plan, d: &Path) -> Plan {
+        p.backup = d.join("backups").join(p.backup.file_name().unwrap());
+        p
+    }
+
+    #[test]
+    fn backups_live_under_openpet_home() {
+        let b = backup_path(Path::new(
+            "C:\\Users\\k\\proj\\.claude\\settings.local.json",
+        ));
+        assert!(b.starts_with(paths::openpet_home().join("backups")));
+        let name = b.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.ends_with("-C_Users_k_proj_.claude_settings.local.json"),
+            "{name}"
+        );
+    }
+
     fn read(p: &Path) -> Value {
         serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
     }
@@ -439,7 +478,7 @@ mod tests {
     fn fresh_install_writes_valid_settings() {
         let d = tmpdir("fresh");
         let o = opts(&d, Agent::Claude, Scope::Local);
-        assert!(apply(&plan_install(&o).unwrap()).unwrap());
+        assert!(apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap());
         let v = read(&d.join(".claude/settings.local.json"));
         assert_eq!(
             v["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
@@ -453,7 +492,7 @@ mod tests {
         );
         assert_eq!(v["statusLine"]["refreshInterval"], 1);
         // Running it again changes nothing and leaves no duplicate.
-        assert!(!apply(&plan_install(&o).unwrap()).unwrap());
+        assert!(!apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap());
         let v = read(&d.join(".claude/settings.local.json"));
         assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&d);
@@ -469,7 +508,8 @@ mod tests {
           "statusLine":{"type":"command","command":"npx ccstatusline"}}"#;
         fs::write(&p, mine).unwrap();
         let o = opts(&d, Agent::Claude, Scope::Project);
-        let plan = plan_install(&o).unwrap();
+        let mut plan = plan_install(&o).unwrap();
+        plan.backup = d.join("backup.json");
         assert!(
             plan.notes
                 .iter()
@@ -485,10 +525,13 @@ mod tests {
         let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 2);
         assert_eq!(pre[0]["hooks"][0]["command"], "my-linter");
-        // The old file is kept beside it.
-        assert_eq!(fs::read_to_string(backup_path(&p)).unwrap(), mine);
+        // The old file is kept, and nothing new appears in the project.
+        assert_eq!(fs::read_to_string(d.join("backup.json")).unwrap(), mine);
+        assert_eq!(fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
         // Uninstall puts it back the way it was, apart from formatting.
-        assert!(apply(&plan_uninstall(&o).unwrap()).unwrap());
+        let mut un = plan_uninstall(&o).unwrap();
+        un.backup = d.join("backup2.json");
+        assert!(apply(&un).unwrap());
         let v = read(&p);
         let orig: Value = serde_json::from_str(mine).unwrap();
         assert_eq!(v, orig);
@@ -503,7 +546,7 @@ mod tests {
         fs::write(&p, r#"{"statusLine":{"type":"command","command":"other"}}"#).unwrap();
         let mut o = opts(&d, Agent::Claude, Scope::Local);
         o.replace_statusline = true;
-        apply(&plan_install(&o).unwrap()).unwrap();
+        apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap();
         assert!(is_openpet_command(
             read(&p)["statusLine"]["command"].as_str().unwrap()
         ));
@@ -526,11 +569,11 @@ mod tests {
     fn codex_project_hooks() {
         let d = tmpdir("codex");
         let o = opts(&d, Agent::Codex, Scope::Project);
-        apply(&plan_install(&o).unwrap()).unwrap();
+        apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap();
         let v = read(&d.join(".codex/hooks.json"));
         assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], ".*");
         assert!(v.get("statusLine").is_none());
-        apply(&plan_uninstall(&o).unwrap()).unwrap();
+        apply(&in_dir(plan_uninstall(&o).unwrap(), &d)).unwrap();
         assert_eq!(read(&d.join(".codex/hooks.json")), json!({}));
         let _ = fs::remove_dir_all(&d);
     }

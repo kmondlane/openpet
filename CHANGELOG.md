@@ -29,7 +29,7 @@ let these through.
 
 - `openpet install` and `openpet uninstall` write openpet's hooks and the pet's
   status line into Claude Code's or Codex's settings file. They keep every other
-  setting, back the old file up first, refuse to touch a file that isn't valid
+  setting, back the old file up to `~/.openpet/backups/` first, refuse to touch a file that isn't valid
   JSON, and keep a status line that isn't openpet's unless asked.
 - `openpet hooks` prints plain JSON on stdout (the hint about where it goes is
   on stderr), so its output can be saved straight to a settings file.
