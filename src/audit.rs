@@ -344,6 +344,15 @@ pub fn verify_recent(paths: &Paths, bytes: u64) -> Report {
     check(paths, bytes)
 }
 
+/// How many entries the whole log has for one session, without checking them.
+/// Much cheaper than `verify`.
+pub fn entries_for_session(paths: &Paths, session: &str) -> usize {
+    let log = fs::read(paths.log()).unwrap_or_default();
+    // Quotes inside a logged command are escaped, so only the real field matches.
+    let field = format!("\"session\":{}", serde_json::json!(session));
+    String::from_utf8_lossy(&log).matches(&field).count()
+}
+
 fn check(paths: &Paths, bytes: u64) -> Report {
     let key = match fs::read_to_string(paths.key()) {
         Ok(k) => Some(k.trim().as_bytes().to_vec()),
@@ -696,5 +705,25 @@ mod tests {
         )
         .unwrap();
         assert!(!verify_recent(&p, 3000).intact());
+    }
+
+    #[test]
+    fn a_session_is_counted_beyond_the_recent_part() {
+        let p = tmp("session");
+        let sid = add(&p, "Read", Decision::Allow).session;
+        for _ in 0..40 {
+            add(&p, "Read", Decision::Allow);
+        }
+        let r = verify_recent(&p, 3000);
+        assert!(r.partial && r.good < 41);
+        assert_eq!(entries_for_session(&p, &sid), 41);
+        assert_eq!(entries_for_session(&p, "someone-else"), 0);
+        // A command that mentions the session doesn't add to its count.
+        let mut e = r.entries[0].clone();
+        e.session = "other".into();
+        e.subject = format!("echo '\"session\":\"{sid}\"'");
+        let mut f = OpenOptions::new().append(true).open(p.log()).unwrap();
+        writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(entries_for_session(&p, &sid), 41);
     }
 }

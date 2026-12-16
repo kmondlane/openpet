@@ -392,6 +392,8 @@ pub fn read_reaction(p: &Paths) -> Option<Reaction> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Tampered(String),
+    /// This many tool calls ran in this session without a guard entry.
+    Unguarded(u64),
     Petted,
     Decision {
         decision: Decision,
@@ -400,6 +402,16 @@ pub enum Event {
         reason: String,
     },
     Reacted(ReactKind),
+}
+
+/// An unguarded call outranks everything but a broken log: it means the guard
+/// isn't in the loop, which matters more than anything it did.
+pub fn with_unguarded(event: Option<Event>, unguarded: u64) -> Option<Event> {
+    match event {
+        Some(Event::Tampered(t)) => Some(Event::Tampered(t)),
+        _ if unguarded > 0 => Some(Event::Unguarded(unguarded)),
+        e => e,
+    }
 }
 
 /// Pick the event the bubble should show, newest first. `None` means no bubble.
@@ -437,6 +449,14 @@ pub fn say(e: &Event, b: &Bones, name: &str) -> String {
     let snark = b.snarky();
     match e {
         Event::Tampered(why) => format!("Someone changed my log! {why}"),
+        Event::Unguarded(n) => {
+            let calls = if *n == 1 { "call" } else { "calls" };
+            if snark {
+                format!("{n} {calls} got past me. Nobody asked me. Run `openpet doctor`.")
+            } else {
+                format!("{n} tool {calls} ran without me checking. Run `openpet doctor`.")
+            }
+        }
         Event::Petted => {
             if snark {
                 "Fine. That was nice. Don't tell anyone.".into()
@@ -627,7 +647,7 @@ pub fn render(st: &Status) -> Vec<String> {
 /// log alone would give.
 pub fn mood_for(event: Option<&Event>, from_log: Mood) -> Mood {
     match event {
-        Some(Event::Tampered(_)) => Mood::Shocked,
+        Some(Event::Tampered(_)) | Some(Event::Unguarded(_)) => Mood::Shocked,
         Some(Event::Petted) | Some(Event::Reacted(ReactKind::TestsPassed)) => Mood::Content,
         Some(Event::Reacted(_)) => Mood::Curious,
         _ => from_log,
@@ -761,6 +781,12 @@ pub fn classify(raw: &str) -> Option<ReactKind> {
 
 /// `openpet react`: runs after each tool call. Never blocks, prints nothing.
 pub fn react_hook(p: &Paths, raw: &str) {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        if v.get("tool_name").is_some() {
+            let sid = v.get("session_id").and_then(|s| s.as_str()).unwrap_or("");
+            crate::seen::record(p, sid, now_unix_ms());
+        }
+    }
     if let Some(kind) = classify(raw) {
         let r = Reaction {
             at: now_unix_ms(),
@@ -923,6 +949,46 @@ mod tests {
             classify(r#"{"tool_name":"Read","tool_input":{},"tool_response":"error: x"}"#),
             None
         );
+    }
+
+    #[test]
+    fn unguarded_calls_outrank_all_but_a_broken_log() {
+        assert_eq!(with_unguarded(None, 0), None);
+        assert_eq!(
+            with_unguarded(Some(Event::Petted), 2),
+            Some(Event::Unguarded(2))
+        );
+        assert_eq!(
+            with_unguarded(Some(Event::Tampered("x".into())), 2),
+            Some(Event::Tampered("x".into()))
+        );
+        let b = bones("seed-1");
+        let s = soul("seed-1");
+        let st = status(&b, &s, Some(Event::Unguarded(1)), 100);
+        let text = render(&st).join("\n");
+        assert!(text.contains("openpet doctor"), "{text}");
+        assert_eq!(
+            mood_for(Some(&Event::Unguarded(1)), Mood::Busy),
+            Mood::Shocked
+        );
+    }
+
+    #[test]
+    fn react_hook_counts_the_session() {
+        let d = std::env::temp_dir().join(format!("openpet-react-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = Paths::new(d.clone());
+        react_hook(
+            &p,
+            r#"{"session_id":"s1","tool_name":"Read","tool_input":{},"tool_response":"ok"}"#,
+        );
+        react_hook(
+            &p,
+            r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":"ok"}"#,
+        );
+        react_hook(&p, "not json");
+        assert_eq!(crate::seen::read(&p).sessions["s1"].calls, 2);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

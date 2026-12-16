@@ -423,6 +423,13 @@ mod tests {
                 "echo hi > ~/.openpet/audit.jsonl",
                 "protect-openpet",
             ),
+            ("Bash", "rm -rf ~/.openpet", "protect-openpet"),
+            ("Bash", "ls ~/.openpet*", "protect-openpet"),
+            (
+                "PowerShell",
+                r"Remove-Item C:\Users\k\.openpet\backups\x",
+                "protect-openpet",
+            ),
             ("Bash", "cat wallet/seed_phrase.txt", "wallet"),
             ("Bash", "openpet mute && cargo build", "pet-controls"),
             ("PowerShell", "openpet.exe off", "pet-controls"),
@@ -440,6 +447,12 @@ mod tests {
                 "{tool} {subject}"
             );
         }
+        // A backup left by openpet 0.1 sits next to the settings file. Its name
+        // is not the protected folder, so cleaning it up should not trip the rule.
+        assert_ne!(
+            d("Bash", "rm .claude/settings.local.json.openpet-backup").1,
+            "protect-openpet"
+        );
     }
 
     #[test]

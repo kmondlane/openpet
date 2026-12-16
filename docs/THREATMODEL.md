@@ -82,6 +82,7 @@ every way the promise could break.
 | Set `OPENPET_HOME` in a project's settings | The hooks ignore it |
 | Plant a git hook, editor task or `CLAUDE.md` | `runs-later`: *ask* |
 | Break the guard so that calls go through | `onFailure: "block"`, and a crash exits 2 |
+| Guard hook removed, or fails without `onFailure: "block"`, so the agent goes ahead | Pet shows `⚠ N unguarded`; `doctor` heartbeat names the session |
 | Hostile escape codes in a command or tool name | The screen and status line replace control characters before drawing |
 
 ## Known gaps (honest list)
@@ -104,6 +105,10 @@ every way the promise could break.
   folder, everything in there counts as the workspace.
 - **Your own allow rules can reopen this.** A `pattern` in an allow rule is only
   a regex on the command. Prefer `[[rule.command]]` and `inside_cwd`.
+- **The heartbeat needs the status line and the react hook.** Both come from
+  the same binary, so if it's deleted the pet vanishes rather than warns. Claude
+  Code then blocks every call; run `openpet doctor`. Codex has neither, so Codex
+  sessions get no heartbeat.
 - **Codex can't ask**, and has no option to block when a hook fails. openpet's
   "ask" leaves the call to Codex's own approvals.
 - **A shared `--project` install finds its folder through `HOME`**, which a

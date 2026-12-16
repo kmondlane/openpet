@@ -38,7 +38,7 @@ default = "ask"
 id = "protect-openpet"
 decision = "deny"
 tools = ["*"]
-patterns = ['\.openpet', 'OPENPET_HOME']
+patterns = ['\.openpet(?:[^\w-]|$)', 'OPENPET_HOME']
 reason = "The audit log, key and policy are off-limits to the agent."
 
 [[rule]]

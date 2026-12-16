@@ -2,6 +2,7 @@ mod audit;
 mod call;
 mod companion;
 mod demo;
+mod doctor;
 mod guard;
 mod install;
 mod lens;
@@ -10,6 +11,7 @@ mod pet;
 mod policy;
 mod realpath;
 mod replay;
+mod seen;
 mod shellwords;
 mod tui;
 mod util;
@@ -47,6 +49,8 @@ USAGE
                              Claude default: .claude/settings.local.json here
   openpet uninstall [same options]
                              Take openpet's hooks back out
+  openpet doctor [--dir DIR]  Check the install: policy, log, pet, and which
+                             settings files run openpet (reads only)
   openpet hooks [claude|codex]
                              Print the hook settings as JSON
   openpet policy             Print the built-in policy
@@ -172,6 +176,20 @@ fn statusline(paths: &Paths) -> i32 {
         None => r.entries.iter().collect(),
     };
     let counts = count(&mine);
+    let unguarded = session
+        .as_ref()
+        .map(|sid| {
+            let seen = seen::read(paths);
+            let seen = seen.sessions.get(sid);
+            match seen::unguarded(seen, mine.len()) {
+                // Part of this session may be in the part that wasn't read.
+                n if n > 0 && r.partial => {
+                    seen::unguarded(seen, audit::entries_for_session(paths, sid))
+                }
+                n => n,
+            }
+        })
+        .unwrap_or(0);
     let last = mine.last().copied();
     let now = util::now_unix_ms();
     let last_ms = last.and_then(|e| util::parse_rfc3339_ms(&e.ts));
@@ -179,11 +197,15 @@ fn statusline(paths: &Paths) -> i32 {
         .map(|t| now.saturating_sub(t) as f64 / 1000.0)
         .unwrap_or(f64::MAX);
     let mood = pet::mood(last, age, !r.intact());
-    let chain = match (r.intact(), r.partial) {
-        (true, false) => "✓",
+    let chain = if !r.intact() {
+        "✗ log broken".to_string()
+    } else if unguarded > 0 {
+        format!("⚠ {unguarded} unguarded")
+    } else if r.partial {
         // Only the end of a long log was checked, so don't claim more.
-        (true, true) => "✓ recent",
-        _ => "✗ log broken",
+        "✓ recent".to_string()
+    } else {
+        "✓".to_string()
     };
     let summary = format!(
         "{chain} · {} ok · {} asked · {} blocked",
@@ -209,6 +231,7 @@ fn statusline(paths: &Paths) -> i32 {
         .and_then(|c| c.parse().ok())
         .unwrap_or(80);
     let color = std::env::var_os("NO_COLOR").is_none();
+    let event = companion::with_unguarded(event, unguarded);
     let mood = companion::mood_for(event.as_ref(), mood);
     let rows = companion::render(&companion::Status {
         bones: &bones,
@@ -459,6 +482,13 @@ fn main() {
             eprintln!("{where_}");
             print!("{json}");
             0
+        }
+        "doctor" => {
+            let dir = match value(&args.rest, "--dir") {
+                Some(d) => PathBuf::from(d),
+                None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            };
+            doctor::run(&paths, &dir)
         }
         "install" | "uninstall" => {
             let exe = std::env::current_exe()

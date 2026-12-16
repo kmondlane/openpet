@@ -40,7 +40,7 @@ impl Paths {
     pub fn key(&self) -> PathBuf {
         self.home.join("key")
     }
-    /// Not `audit.lock`: guards from before 0.2 delete that one when it's old.
+    /// Not `audit.lock`: guards up to 0.2 delete that one when it's old.
     pub fn lock(&self) -> PathBuf {
         self.home.join("log.lock")
     }
@@ -49,6 +49,10 @@ impl Paths {
     }
     pub fn anchor(&self) -> PathBuf {
         self.home.join("anchor")
+    }
+    /// Tool calls the react hook saw finish, per session.
+    pub fn seen(&self) -> PathBuf {
+        self.home.join("seen.json")
     }
 }
 
