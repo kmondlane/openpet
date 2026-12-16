@@ -65,6 +65,7 @@ every way the promise could break.
 | Delete a line | Sequence and chain: `verify` names the gap |
 | Forge an entry without the key | HMAC fails |
 | Truncate the end | `watch` (it remembers what it saw), `verify --expect` |
+| Guard hook removed, can't start, or times out, so the agent goes ahead | Pet shows `⚠ N unguarded`; `doctor` heartbeat names the session |
 | Hostile escape codes in a command | The screen replaces control characters before drawing |
 
 ## Known gaps (honest list)
@@ -79,6 +80,9 @@ every way the promise could break.
   any process you run. The policy keeps the agent's tools away from it; it
   doesn't stop malware already on the machine. Moving the key to the OS keychain
   or a separate user would close this.
+- **The heartbeat needs the status line and the react hook.** Both come from
+  the same binary, so if it's deleted the pet vanishes rather than warns; run
+  `openpet doctor`. Codex has neither, so Codex sessions get no heartbeat.
 - **Codex can't ask.** openpet's "ask" leaves the call to Codex's own approvals.
 - **Write/Edit content isn't checked**, only the path. A file the agent writes
   can later be run by an allowed command.

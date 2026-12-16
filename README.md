@@ -126,6 +126,10 @@ can't buy a rarer pet.
   and `openpet rename NAME`. Run these in your own terminal: the policy stops
   the agent from muting, hiding or renaming your pet.
 - The counts beside its name are for the Claude Code session you're in.
+- If a tool call in this session ran without going through the guard (its hook
+  was removed, can't start, or timed out), the pet says so and the counts start
+  with `⚠ N unguarded`. The `react` hook counts the calls that ran; the guard's
+  log counts the ones it checked.
 - `refreshInterval: 1` in the settings keeps it animating while the
   session is idle. Narrow terminals get a one-line face instead.
 
@@ -213,6 +217,10 @@ Run `openpet doctor` first. It names the problem and the fix.
   still has `openpet.exe` open. Close it and build again.
 - **Moved or reinstalled openpet.** Hooks hold the full path to the binary, and
   the agent skips a hook it can't start. Run `openpet install` again.
+- **"⚠ unguarded" beside the pet.** Tool calls ran in this session without the
+  guard seeing them. Doctor's heartbeat line names the session; its settings
+  lines show which hook is missing or points at a program that's gone. If the
+  binary itself is gone, the pet disappears too, so doctor is the check for that.
 - **Every call is blocked.** Your `~/.openpet/policy.toml` doesn't parse; doctor
   shows the line. Fix it or delete it to go back to the built-in policy.
 - **Remove openpet.** `openpet uninstall` (add `--project` or `--user` for the

@@ -4,7 +4,7 @@
 
 use crate::install::{self, Agent, Opts, Scope};
 use crate::paths::Paths;
-use crate::{audit, companion, guard};
+use crate::{audit, companion, guard, seen, util};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -240,6 +240,13 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         ));
     }
 
+    // Heartbeat: did every tool call that ran go through the guard?
+    out.extend(heartbeat(
+        &r.entries,
+        &seen::read(paths),
+        util::now_unix_ms(),
+    ));
+
     // Pet (read only: a pet that hasn't hatched yet is not a problem).
     if paths.home.join("pet.json").is_file() {
         let soul = companion::load_or_hatch(paths);
@@ -311,10 +318,109 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
     code
 }
 
+/// Sessions in the last day where tool calls ran without a guard entry.
+pub fn heartbeat(entries: &[audit::Entry], s: &seen::Seen, now: u128) -> Vec<Line> {
+    const DAY_MS: u128 = 24 * 60 * 60 * 1000;
+    let recent: Vec<_> = s
+        .sessions
+        .iter()
+        .filter(|(_, v)| now.saturating_sub(v.last) < DAY_MS)
+        .collect();
+    if recent.is_empty() {
+        return vec![line(
+            Level::Ok,
+            "heartbeat: no Claude Code tool calls seen in the last day (the react hook counts them)",
+        )];
+    }
+    let mut bad: Vec<(u64, &String, u128)> = recent
+        .iter()
+        .filter_map(|(sid, v)| {
+            let guarded = entries.iter().filter(|e| &e.session == *sid).count();
+            let n = seen::unguarded(Some(v), guarded);
+            (n > 0).then_some((n, *sid, v.last))
+        })
+        .collect();
+    if bad.is_empty() {
+        return vec![line(
+            Level::Ok,
+            format!(
+                "heartbeat: every tool call that ran went through the guard ({} session{} in the last day)",
+                recent.len(),
+                if recent.len() == 1 { "" } else { "s" }
+            ),
+        )];
+    }
+    bad.sort_by(|a, b| b.2.cmp(&a.2));
+    let mut out = vec![line(
+        Level::Fail,
+        "heartbeat: tool calls ran without the guard. Its hook is missing, can't start, or timed out, and the agent went ahead. Check the settings files below.",
+    )];
+    for (n, sid, last) in bad.iter().take(3) {
+        let short: String = sid.chars().take(8).collect();
+        out.push(line(
+            Level::Fail,
+            format!(
+                "  session {short}…: {n} unguarded, last call at {} UTC",
+                util::clock(&util::rfc3339_ms(*last))
+            ),
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn entry(session: &str) -> audit::Entry {
+        audit::Entry {
+            seq: 1,
+            ts: String::new(),
+            agent: "claude".into(),
+            session: session.into(),
+            cwd: String::new(),
+            tool: "Bash".into(),
+            subject: String::new(),
+            decision: audit::Decision::Allow,
+            rule: "x".into(),
+            reason: String::new(),
+            prev: String::new(),
+            mac: String::new(),
+        }
+    }
+
+    #[test]
+    fn heartbeat_names_sessions_that_ran_unguarded() {
+        let now = 10 * 24 * 60 * 60 * 1000;
+        let mut s = seen::Seen::default();
+        s.sessions.insert(
+            "good-session".into(),
+            seen::Session {
+                calls: 2,
+                last: now - 1_000,
+            },
+        );
+        let entries = vec![entry("good-session"), entry("good-session")];
+        let out = heartbeat(&entries, &s, now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].level, Level::Ok);
+
+        s.sessions.insert(
+            "bad-session".into(),
+            seen::Session {
+                calls: 3,
+                last: now - 2_000,
+            },
+        );
+        let out = heartbeat(&entries, &s, now);
+        assert_eq!(out[0].level, Level::Fail);
+        assert!(out[1].text.contains("bad-sess") && out[1].text.contains("3 unguarded"));
+
+        // A day later it's history, not a live problem.
+        let out = heartbeat(&entries, &s, now + 2 * 24 * 60 * 60 * 1000);
+        assert_eq!(out[0].level, Level::Ok);
+    }
 
     #[test]
     fn finds_the_program() {

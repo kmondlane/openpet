@@ -9,6 +9,7 @@ mod paths;
 mod pet;
 mod policy;
 mod replay;
+mod seen;
 mod tui;
 mod util;
 
@@ -163,6 +164,10 @@ fn statusline(paths: &Paths) -> i32 {
         None => r.entries.iter().collect(),
     };
     let counts = count(&mine);
+    let unguarded = session
+        .as_ref()
+        .map(|sid| seen::unguarded(seen::read(paths).sessions.get(sid), mine.len()))
+        .unwrap_or(0);
     let last = mine.last().copied();
     let now = util::now_unix_ms();
     let last_ms = last.and_then(|e| util::parse_rfc3339_ms(&e.ts));
@@ -170,7 +175,13 @@ fn statusline(paths: &Paths) -> i32 {
         .map(|t| now.saturating_sub(t) as f64 / 1000.0)
         .unwrap_or(f64::MAX);
     let mood = pet::mood(last, age, !r.intact());
-    let chain = if r.intact() { "✓" } else { "✗ log broken" };
+    let chain = if !r.intact() {
+        "✗ log broken".to_string()
+    } else if unguarded > 0 {
+        format!("⚠ {unguarded} unguarded")
+    } else {
+        "✓".to_string()
+    };
     let summary = format!(
         "{chain} · {} ok · {} asked · {} blocked",
         counts.allow, counts.ask, counts.deny
@@ -195,6 +206,7 @@ fn statusline(paths: &Paths) -> i32 {
         .and_then(|c| c.parse().ok())
         .unwrap_or(80);
     let color = std::env::var_os("NO_COLOR").is_none();
+    let event = companion::with_unguarded(event, unguarded);
     let mood = companion::mood_for(event.as_ref(), mood);
     let rows = companion::render(&companion::Status {
         bones: &bones,
