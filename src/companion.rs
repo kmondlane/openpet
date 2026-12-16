@@ -555,7 +555,10 @@ pub fn render(st: &Status) -> Vec<String> {
     let bubble_text = if st.soul.muted {
         None
     } else {
-        st.event.as_ref().map(|e| say(e, st.bones, &name))
+        // Tool names come from the agent: keep escape codes out of the terminal.
+        st.event
+            .as_ref()
+            .map(|e| crate::util::one_line(&say(e, st.bones, &name), 400))
     };
     // Too narrow for the sprite: a face and the words on one row.
     if max < SPRITE_W + 1 + 24 {
@@ -933,6 +936,7 @@ mod tests {
             cwd: String::new(),
             tool: "Bash".into(),
             subject: String::new(),
+            cut: None,
             decision: Decision::Deny,
             rule: "x".into(),
             reason: String::new(),
@@ -963,5 +967,27 @@ mod tests {
         let c = card(&s, &bones("card"), false);
         let w = c[0].chars().count();
         assert!(c.iter().all(|l| l.chars().count() == w));
+    }
+
+    #[test]
+    fn a_tool_name_cannot_drive_the_terminal() {
+        let s = soul("esc");
+        let b = bones("esc");
+        let rows = render(&Status {
+            bones: &b,
+            soul: &s,
+            mood: Mood::Curious,
+            event: Some(Event::Decision {
+                decision: Decision::Ask,
+                tool: "x\x1b]0;title\x07".into(),
+                agent: "claude".into(),
+                reason: String::new(),
+            }),
+            summary: String::new(),
+            frame: 0,
+            cols: 120,
+            color: false,
+        });
+        assert!(!rows.join("").contains(char::is_control), "{rows:?}");
     }
 }

@@ -10,11 +10,17 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// `OPENPET_HOME`, else `~/.openpet`.
+/// `~/.openpet`. The hooks use this or `--home`, never `OPENPET_HOME`: a
+/// project's settings can set variables, and so pick the policy.
+pub fn default_home() -> PathBuf {
+    home_dir().join(".openpet")
+}
+
+/// `OPENPET_HOME`, else `~/.openpet`. For commands you run yourself.
 pub fn openpet_home() -> PathBuf {
     std::env::var_os("OPENPET_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".openpet"))
+        .unwrap_or_else(default_home)
 }
 
 pub struct Paths {
@@ -34,8 +40,9 @@ impl Paths {
     pub fn key(&self) -> PathBuf {
         self.home.join("key")
     }
+    /// Not `audit.lock`: guards from before 0.2 delete that one when it's old.
     pub fn lock(&self) -> PathBuf {
-        self.home.join("audit.lock")
+        self.home.join("log.lock")
     }
     pub fn policy(&self) -> PathBuf {
         self.home.join("policy.toml")

@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+Security fixes from an adversarial review. **Run `openpet install` again to get
+the first two.** If you have your own `policy.toml`, compare it with
+`openpet policy`: the old `safe-commands` and `read-only` rules are the ones that
+let these through.
+
+- The guard fails closed: Claude Code (2.1.295 or newer) blocks the call if the
+  guard is missing, crashes or times out.
+- The hooks ignore `OPENPET_HOME`, which a project's settings could set, and
+  carry their folder on the command line.
+- `safe-commands` lists exact commands and options. Newlines, redirects,
+  wildcards, `find -delete`, `rg --pre`, `git diff --output` and the like now ask.
+- Reads outside the workspace ask. Paths are checked where they really lead,
+  through links and Windows short names.
+- Deny rules see every string in a call, cleaned of quotes and doubled slashes,
+  and cover every tool that takes a command. openpet's folder is protected
+  wherever it is.
+- New rule `runs-later`: writing git hooks, editor tasks, CI files, `.mcp.json`
+  or `CLAUDE.md` asks.
+- `verify` notices a log that was deleted, cut short or can't be read. Commands
+  too long to log whole keep both ends, their length and a SHA-256. Old logs
+  still verify; older versions of openpet can't read the new entries.
+- The log is locked by the operating system, so a guard that died can't leave a
+  lock behind that blocks calls or lets two write at once.
+- The status line rereads only the end of a long log, and strips escape codes.
+
 - `openpet install` and `openpet uninstall` write openpet's hooks and the pet's
   status line into Claude Code's or Codex's settings file. They keep every other
   setting, back the old file up first, refuse to touch a file that isn't valid

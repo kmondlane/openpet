@@ -1,4 +1,5 @@
 mod audit;
+mod call;
 mod companion;
 mod demo;
 mod guard;
@@ -7,13 +8,15 @@ mod lens;
 mod paths;
 mod pet;
 mod policy;
+mod realpath;
 mod replay;
+mod shellwords;
 mod tui;
 mod util;
 
 use paths::Paths;
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const HELP: &str = "openpet: a pet that watches your coding agent
 
@@ -101,7 +104,7 @@ fn value(rest: &[String], name: &str) -> Option<String> {
 
 /// The settings block to paste, and a hint (for stderr) on where it goes. The
 /// JSON on stdout is plain JSON, so `openpet hooks > file` gives a valid file.
-fn hooks(agent: &str) -> (String, String) {
+fn hooks(agent: &str, home: &Path) -> (String, String) {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "openpet".into());
@@ -118,9 +121,15 @@ fn hooks(agent: &str) -> (String, String) {
             "# for .claude/settings.local.json, .claude/settings.json or ~/.claude/settings.json. `openpet install` does this for you."
         }
     };
-    let mut json = serde_json::to_string_pretty(&install::wanted(a, &exe)).expect("json");
+    let mut json =
+        serde_json::to_string_pretty(&install::wanted(a, &exe, Some(home))).expect("json");
     json.push('\n');
     (hint.to_string(), json)
+}
+
+/// The hooks run in whatever folder the agent is in, so write paths in full.
+fn full(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 fn session_of(raw: &str) -> Option<String> {
@@ -145,6 +154,9 @@ fn count(entries: &[&audit::Entry]) -> audit::Counts {
     c
 }
 
+/// How much of the log the status line rereads each second: some 4,000 calls.
+const STATUSLINE_BYTES: u64 = 2 << 20;
+
 fn statusline(paths: &Paths) -> i32 {
     // Claude Code pipes its session JSON in. The pet uses only session_id, so
     // the counts and bubbles are about this session, not every session ever.
@@ -154,7 +166,7 @@ fn statusline(paths: &Paths) -> i32 {
         let _ = std::io::stdin().take(1 << 20).read_to_string(&mut raw);
         session = session_of(&raw);
     }
-    let r = audit::verify(paths);
+    let r = audit::verify_recent(paths, STATUSLINE_BYTES);
     let mine: Vec<&audit::Entry> = match &session {
         Some(sid) => r.entries.iter().filter(|e| &e.session == sid).collect(),
         None => r.entries.iter().collect(),
@@ -167,7 +179,12 @@ fn statusline(paths: &Paths) -> i32 {
         .map(|t| now.saturating_sub(t) as f64 / 1000.0)
         .unwrap_or(f64::MAX);
     let mood = pet::mood(last, age, !r.intact());
-    let chain = if r.intact() { "✓" } else { "✗ log broken" };
+    let chain = match (r.intact(), r.partial) {
+        (true, false) => "✓",
+        // Only the end of a long log was checked, so don't claim more.
+        (true, true) => "✓ recent",
+        _ => "✗ log broken",
+    };
     let summary = format!(
         "{chain} · {} ok · {} asked · {} blocked",
         counts.allow, counts.ask, counts.deny
@@ -319,7 +336,7 @@ fn run_replay(paths: &Paths, rest: &[String]) -> i32 {
         println!("No tool calls found to replay.");
         return 0;
     }
-    let scored = replay::score(&policy, &calls);
+    let scored = replay::score(&policy, paths, &calls);
     print!(
         "{}",
         replay::report(&calls, &name, &scored, flag(rest, "--examples"))
@@ -346,6 +363,11 @@ fn main() {
     let paths = match (&args.home, args.demo || args.cmd == "demo") {
         (Some(h), _) => Paths::new(h.clone()),
         (None, true) => Paths::new(demo::demo_home()),
+        // What the agent starts goes by its own command line, not by variables
+        // that a project's settings can set.
+        (None, false) if matches!(args.cmd.as_str(), "guard" | "react" | "statusline") => {
+            Paths::new(paths::default_home())
+        }
         (None, false) => Paths::from_env(),
     };
     let code = match args.cmd.as_str() {
@@ -368,7 +390,7 @@ fn main() {
         "guard" => {
             let agent = match value(&args.rest, "--agent") {
                 None => None,
-                Some(a) => match guard::Agent::parse(&a) {
+                Some(a) => match call::Agent::parse(&a) {
                     Some(a) => Some(a),
                     None => {
                         eprintln!("openpet: blocked, unknown --agent {a}");
@@ -433,7 +455,7 @@ fn main() {
         }
         "hooks" => {
             let agent = args.rest.first().map(String::as_str).unwrap_or("claude");
-            let (where_, json) = hooks(agent);
+            let (where_, json) = hooks(agent, &full(&paths.home));
             eprintln!("{where_}");
             print!("{json}");
             0
@@ -442,7 +464,7 @@ fn main() {
             let exe = std::env::current_exe()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| "openpet".into());
-            install::run(&args.cmd, &args.rest, exe)
+            install::run(&args.cmd, &args.rest, exe, full(&paths.home))
         }
         "policy" => {
             print!("{}", policy::DEFAULT_POLICY);

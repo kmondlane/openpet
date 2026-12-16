@@ -35,11 +35,14 @@ pub struct Opts {
     pub dry_run: bool,
     pub replace_statusline: bool,
     pub exe: String,
+    /// openpet's folder, written into the hooks so that nothing the agent's
+    /// environment says can point them at another policy.
+    pub home: PathBuf,
 }
 
 /// Parse `install`/`uninstall` arguments: `[claude|codex] [--local|--project|--user]
 /// [--dir DIR] [--dry-run] [--replace-statusline]`.
-pub fn parse(rest: &[String], exe: String) -> Result<Opts, String> {
+pub fn parse(rest: &[String], exe: String, home: PathBuf) -> Result<Opts, String> {
     let mut agent = Agent::Claude;
     let mut scope = None;
     let mut dir = None;
@@ -78,6 +81,7 @@ pub fn parse(rest: &[String], exe: String) -> Result<Opts, String> {
         dry_run,
         replace_statusline,
         exe,
+        home,
     })
 }
 
@@ -100,28 +104,34 @@ pub fn is_openpet_command(cmd: &str) -> bool {
     .is_match(cmd)
 }
 
-fn quoted(exe: &str, sub: &str) -> String {
-    format!("\"{}\" {sub}", exe.replace('\\', "/"))
+fn quoted(exe: &str, sub: &str, home: Option<&Path>) -> String {
+    let slashes = |s: &str| s.replace('\\', "/");
+    let mut cmd = format!("\"{}\" {sub}", slashes(exe));
+    if let Some(h) = home {
+        cmd.push_str(&format!(" --home \"{}\"", slashes(&h.to_string_lossy())));
+    }
+    cmd
 }
 
-/// The settings openpet wants, as JSON.
-pub fn wanted(agent: Agent, exe: &str) -> Value {
+/// The settings openpet wants, as JSON. `home` is None for settings that are
+/// shared, where each person's own folder applies.
+pub fn wanted(agent: Agent, exe: &str, home: Option<&Path>) -> Value {
     match agent {
         Agent::Claude => json!({
             "hooks": {
                 "PreToolUse": [
-                    { "matcher": "*", "hooks": [ { "type": "command", "command": quoted(exe, "guard --agent claude"), "timeout": 10 } ] }
+                    { "matcher": "*", "hooks": [ { "type": "command", "command": quoted(exe, "guard --agent claude", home), "timeout": 10, "onFailure": "block" } ] }
                 ],
                 "PostToolUse": [
-                    { "matcher": "*", "hooks": [ { "type": "command", "command": quoted(exe, "react"), "timeout": 5 } ] }
+                    { "matcher": "*", "hooks": [ { "type": "command", "command": quoted(exe, "react", home), "timeout": 5 } ] }
                 ]
             },
-            "statusLine": { "type": "command", "command": quoted(exe, "statusline"), "refreshInterval": 1 }
+            "statusLine": { "type": "command", "command": quoted(exe, "statusline", home), "refreshInterval": 1 }
         }),
         Agent::Codex => json!({
             "hooks": {
                 "PreToolUse": [
-                    { "matcher": ".*", "hooks": [ { "type": "command", "command": quoted(exe, "guard --agent codex"), "timeout": 10, "statusMessage": "openpet is checking" } ] }
+                    { "matcher": ".*", "hooks": [ { "type": "command", "command": quoted(exe, "guard --agent codex", home), "timeout": 10, "statusMessage": "openpet is checking" } ] }
                 ]
             }
         }),
@@ -218,7 +228,8 @@ pub fn plan_install(o: &Opts) -> Result<Plan, String> {
     if replaced > 0 {
         notes.push(format!("replaced {replaced} older openpet hook(s)"));
     }
-    let Value::Object(want) = wanted(o.agent, &o.exe) else {
+    let home = (o.scope != Scope::Project).then_some(o.home.as_path());
+    let Value::Object(want) = wanted(o.agent, &o.exe, home) else {
         unreachable!()
     };
     // Hooks: append openpet's group to each event, after the user's own.
@@ -317,8 +328,8 @@ pub fn backup_path(path: &Path) -> PathBuf {
 }
 
 /// `openpet install` / `openpet uninstall`. Returns the exit code.
-pub fn run(cmd: &str, rest: &[String], exe: String) -> i32 {
-    let o = match parse(rest, exe) {
+pub fn run(cmd: &str, rest: &[String], exe: String, home: PathBuf) -> i32 {
+    let o = match parse(rest, exe, home) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("openpet {cmd}: {e}");
@@ -395,6 +406,7 @@ mod tests {
             dry_run: false,
             replace_statusline: false,
             exe: "C:\\tools\\openpet.exe".into(),
+            home: "C:\\me\\pet home".into(),
         }
     }
 
@@ -431,7 +443,13 @@ mod tests {
         let v = read(&d.join(".claude/settings.local.json"));
         assert_eq!(
             v["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
-            "\"C:/tools/openpet.exe\" guard --agent claude"
+            "\"C:/tools/openpet.exe\" guard --agent claude --home \"C:/me/pet home\""
+        );
+        // Without this, Claude Code runs the call when the guard is missing,
+        // crashes or times out.
+        assert_eq!(
+            v["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"],
+            "block"
         );
         assert_eq!(v["statusLine"]["refreshInterval"], 1);
         // Running it again changes nothing and leaves no duplicate.
@@ -462,6 +480,8 @@ mod tests {
         assert_eq!(v["model"], "opus");
         assert_eq!(v["permissions"]["allow"][0], "Bash(npm test)");
         assert_eq!(v["statusLine"]["command"], "npx ccstatusline");
+        // A shared file must not carry one person's folder.
+        assert!(!v.to_string().contains("--home"));
         let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 2);
         assert_eq!(pre[0]["hooks"][0]["command"], "my-linter");
@@ -517,11 +537,11 @@ mod tests {
 
     #[test]
     fn parse_defaults() {
-        let o = parse(&[], "openpet".into()).unwrap();
+        let o = parse(&[], "openpet".into(), "h".into()).unwrap();
         assert_eq!((o.agent, o.scope), (Agent::Claude, Scope::Local));
-        let o = parse(&["codex".into()], "openpet".into()).unwrap();
+        let o = parse(&["codex".into()], "openpet".into(), "h".into()).unwrap();
         assert_eq!((o.agent, o.scope), (Agent::Codex, Scope::User));
-        assert!(parse(&["codex".into(), "--local".into()], "x".into()).is_err());
-        assert!(parse(&["--nope".into()], "x".into()).is_err());
+        assert!(parse(&["codex".into(), "--local".into()], "x".into(), "h".into()).is_err());
+        assert!(parse(&["--nope".into()], "x".into(), "h".into()).is_err());
     }
 }

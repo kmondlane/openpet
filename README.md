@@ -2,9 +2,14 @@
 
 A pet that watches your coding agent.
 
-> **Even if my agent is prompt-injected, I want** it unable to run code from the
-> internet, read my keys or switch the guard off, **and** a record of everything
-> it tried that nobody can quietly edit.
+> **Even if my agent is prompt-injected, I want** calls that run code from the
+> internet, read my keys or switch the guard off to be blocked, anything the
+> guard can't fully read to come to me first, **and** a record of everything it
+> tried that shows if it was edited.
+
+openpet judges calls; it isn't a sandbox. An allowed test or build still runs the
+project's code as you. Use your agent's sandbox as well, and read the
+[known gaps](docs/THREATMODEL.md#known-gaps-honest-list).
 
 openpet is three things in one small Rust binary:
 
@@ -15,8 +20,9 @@ openpet is three things in one small Rust binary:
    goes into `~/.openpet/audit.jsonl` before the agent gets an answer. Each
    entry is chained to the one before it with an HMAC-SHA256 under a key the
    policy keeps the agent away from. Edit, insert, reorder or delete a line and
-   `openpet verify` names the line. If the log can't be written, the call is
-   blocked: no record, no action.
+   `openpet verify` names the line; cut off the end or delete the file and it
+   says so. If the log can't be written, the call is blocked: no record, no
+   action. This holds against anyone who doesn't have the key.
 3. **Quill and the lens.** `openpet watch` is a terminal screen with Quill, a
    hedgehog who reacts to what the agent is doing (busy, curious when a call
    needs you, spiky when one is blocked, shocked when the log is touched), next
@@ -82,6 +88,15 @@ nothing. If you already have a status line, it keeps yours and tells you; add
 | `.claude/settings.json` | `openpet install --project` | Everyone who clones this project |
 | `~/.claude/settings.json` | `openpet install --user` | You, in every project |
 
+The guard is installed to fail closed: if it is missing, crashes or times out,
+Claude Code (2.1.295 or newer) blocks the call. So if you move or delete the
+binary, every call is blocked until you run `openpet install` again or take the
+hook out. Install from a place that stays put, not from `target/`.
+
+The hooks always use `~/.openpet`, or the folder you gave with `--home` when you
+installed. They ignore `OPENPET_HOME`, because a project's settings can set it.
+`--project` writes a shared file, so it leaves the folder out.
+
 `--dir DIR` points at another project, `--dry-run` prints the result without
 writing it, and `openpet uninstall` (same options) takes openpet back out.
 `openpet hooks claude` prints the same settings as plain JSON if you'd rather
@@ -136,7 +151,7 @@ approval flow (it is still logged). Deny is enforced.
 | --- | --- |
 | `openpet` / `openpet watch` | Quill, the live feed, chain status, the lens |
 | `openpet guard [--agent claude\|codex]` | The hook. JSON in on stdin, decision out |
-| `openpet verify [--expect HEAD]` | Check the chain. Exit 1 if broken. `--expect` checks a head you wrote down earlier, which catches the end of the log being cut off |
+| `openpet verify [--expect HEAD]` | Check the chain. Exit 1 if broken. `--expect` checks a head you wrote down earlier, which also catches someone replacing the whole folder |
 | `openpet demo` | The scripted attack |
 | `openpet statusline` | Your pet under Claude Code's prompt: sprite, speech bubble, name, counts |
 | `openpet card` | Your pet's card: name, rarity, look, stats |
@@ -164,13 +179,24 @@ openpet policy > ~/.openpet/policy.toml   # then edit
 The strictest matching rule wins (deny > ask > allow), so an allow can never
 reopen what a deny closes. A broken policy file blocks every call until fixed.
 
+Without asking, the built-in policy allows reading and editing files that are
+really inside the workspace (links are followed) and a short list of exact
+commands such as `git status` and `cargo test`. A command that chains, redirects,
+uses a wildcard or has an option that isn't listed asks you instead. Run
+`openpet replay` to see what that means for your own sessions.
+
+To start the log over, delete both `audit.jsonl` and `anchor` in `~/.openpet`.
+With only the log gone, `verify` reports it as deleted.
+
 ## How it fits together
 
 See [docs/THREATMODEL.md](docs/THREATMODEL.md): the system drawn as boxes, what
 each box is trusted with, what happens when you remove one, and the gaps.
 
 The trusted part is small on purpose: `src/guard.rs`, `src/policy.rs` and
-`src/audit.rs`, with `sha2`, `regex`, `serde` and `toml`. The screen
+`src/audit.rs`, with `src/call.rs` (takes a call apart), `src/realpath.rs` (where
+a path really leads) and `src/shellwords.rs` (which commands are plain), and the
+crates `sha2`, `regex`, `serde`, `toml` and, on Unix, `rustix`. The screen
 (`src/tui.rs`, `src/pet.rs`, `src/lens.rs`) only reads.
 
 ## Promises pinned to code

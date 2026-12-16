@@ -22,18 +22,23 @@ the trusted code.
 
 ## Invariants
 
-1. **The agent can't do what the policy denies**, whatever text it read: fetched
-   code, secrets, wallet keys, `rm -rf`, sending files out, editing hook
-   settings, touching `~/.openpet`. *Checked by INV-1.*
+1. **A call the policy recognizes as dangerous is denied**, whatever text the
+   agent read: fetched code, secrets, wallet keys, `rm -rf`, sending files out,
+   editing hook settings, touching openpet's folder. **A call the guard can't
+   fully read is never allowed without asking.** *Checked by INV-1.*
 2. **Every attempted call is on the record before it runs.** If the record can't
    be written (locked, unreadable, policy broken), the guard exits 2 and the
    agent's call is blocked. *Checked by INV-2.*
-3. **Nobody can change the record without it showing.** Editing, inserting,
-   moving or deleting an entry breaks the HMAC chain at that line. Cutting the
-   end off is caught against a head you kept (`verify --expect`) or that
-   `openpet watch` has already seen. *Checked by INV-3.*
+3. **Nobody without the key can change the log without it showing.** Editing,
+   inserting, moving or deleting an entry breaks the HMAC chain at that line.
+   Cutting the end off or deleting the log is caught against the anchor, a signed
+   copy of the last head in its own file, and against a head you kept (`verify
+   --expect`) or that `openpet watch` has already seen. *Checked by INV-3.*
 4. **Only the guard writes the record.** The screen, lens and pet only read it,
    which keeps the trusted code small. *Checked by INV-4.*
+5. **If the guard can't run, the call doesn't either.** Missing, crashed, timed
+   out or unable to read its input, it blocks the call in Claude Code, and the
+   environment can't point it at another policy. *Checked by INV-5.*
 
 Each "Checked by" points at [`invariants.toml`](invariants.toml): the code that
 keeps the promise, a check that runs in CI, and a change that must make that check
@@ -47,7 +52,9 @@ every way the promise could break.
 | --- | --- | --- |
 | The policy (file deleted) | Built-in policy applies | Your custom rules |
 | The policy (file broken) | Every call is blocked | Getting work done until you fix it |
-| The log | Decisions still enforced | `verify` sees an empty log; `watch` and `--expect` notice entries they'd seen are gone |
+| The log | Decisions still enforced; `verify` says the log is gone | The entries |
+| The log and the anchor | Decisions still enforced | `verify` sees a log that was never started; only `watch` and `--expect` notice |
+| The openpet binary | Claude Code blocks every call | Getting work done until you reinstall or take the hook out |
 | The key | Decisions still enforced, new key made | Every old entry fails `verify` ("key is missing"), which is loud, not silent |
 | The hook (settings edited) | Nothing: the agent runs unguarded | Everything. The policy denies the agent editing hook settings, but you, or another program, still can |
 | `openpet watch` | All of the above | Live notice of rewrites and cuts; use `verify --expect` |
@@ -64,28 +71,45 @@ every way the promise could break.
 | Edit the audit log outside the agent | HMAC chain: `verify` names the line |
 | Delete a line | Sequence and chain: `verify` names the gap |
 | Forge an entry without the key | HMAC fails |
-| Truncate the end | `watch` (it remembers what it saw), `verify --expect` |
-| Hostile escape codes in a command | The screen replaces control characters before drawing |
+| Truncate the end, or delete the log | The anchor; also `watch` and `verify --expect` |
+| Hide the end of a command behind padding | The log keeps both ends, the length and a SHA-256 of the whole |
+| Spell a path another way (`//`, quotes, a link, a Windows short name) | Deny rules also see the cleaned-up text and the real path |
+| Reach a secret through a wildcard (`cat ~/.s?h/*`) | Not an exact command: *ask* |
+| Slip more into a safe command (a newline, `>`, `find -delete`, `rg --pre`) | Not an exact command: *ask* |
+| Write through a link that leaves the workspace | Links are followed: *ask* |
+| Use another tool as a shell (Monitor, an MCP terminal) | `@shell` deny rules cover any tool that takes a command |
+| Hide a path in another field of the call | Deny rules see every string in it |
+| Set `OPENPET_HOME` in a project's settings | The hooks ignore it |
+| Plant a git hook, editor task or `CLAUDE.md` | `runs-later`: *ask* |
+| Break the guard so that calls go through | `onFailure: "block"`, and a crash exits 2 |
+| Hostile escape codes in a command or tool name | The screen and status line replace control characters before drawing |
 
 ## Known gaps (honest list)
 
-- **Pattern matching isn't parsing.** `cat ~/.ss''h/id_rsa`, variables,
-  `base64` tricks or a script file written first and run later can slip past a
-  regex. The policy defaults to *ask* for anything it doesn't recognize, and the
-  safe-command allow refuses `;`, `&`, `|`, backticks and `$`, but a determined
-  attacker with an allowed interpreter can still get through. A real deployment
-  wants OS sandboxing underneath (Claude Code's sandbox, Codex's sandbox).
-- **Same user, same files.** The agent runs as you, so the key is readable by
-  any process you run. The policy keeps the agent's tools away from it; it
-  doesn't stop malware already on the machine. Moving the key to the OS keychain
-  or a separate user would close this.
-- **Codex can't ask.** openpet's "ask" leaves the call to Codex's own approvals.
-- **Write/Edit content isn't checked**, only the path. A file the agent writes
-  can later be run by an allowed command.
-- **A custom home isn't protected by name.** The protect-openpet rule matches
-  `~/.openpet`. With `--home` or `OPENPET_HOME` set somewhere else, a Write to
-  that folder's `key` or `audit.jsonl` gets *ask*, not *deny*. INV-1 only tests
-  the default path.
+- **Tests and builds run code the agent wrote.** Write/Edit content isn't
+  checked, only the path, and `cargo test` or `npm run build` then runs it as
+  you. That code can read your keys, openpet's key too, and rewrite the log with
+  it so that `verify` passes. Only a sandbox underneath (Claude Code's, Codex's)
+  stops this.
+- **Same user, same files.** For the same reason, any process you run can read
+  the key. Moving it to a separate user, or sending the head somewhere the agent
+  can't reach, would close this. A keychain that unlocks for everything you run
+  would not.
+- **Deny is a text match; ask is the safety net.** Variables, wildcards or
+  `base64` can keep a dangerous command from matching a deny. It then gets *ask*,
+  so you see it, but nothing tells you it is dangerous. Read before you approve.
+- **An allow is checked before the call runs.** A link swapped in between isn't
+  noticed.
+- **The workspace is the folder the agent reports.** If it works in your home
+  folder, everything in there counts as the workspace.
+- **Your own allow rules can reopen this.** A `pattern` in an allow rule is only
+  a regex on the command. Prefer `[[rule.command]]` and `inside_cwd`.
+- **Codex can't ask**, and has no option to block when a hook fails. openpet's
+  "ask" leaves the call to Codex's own approvals.
+- **A shared `--project` install finds its folder through `HOME`**, which a
+  project's settings may be able to change. The other installs name the folder.
+- **The status line checks the last 2 MB of the log**, and says "recent" when
+  there is more. `verify` and `watch` check all of it.
 - **INV-4 is a text search.** It catches the plain ways to call the log writer
   (`audit::append`, a grouped import, a call to `judge`), not an alias or a
   direct `fs::write` to the log path. `demo.rs` is allowed because the scripted

@@ -5,7 +5,8 @@
 //! the commands; they are only judged and recorded.
 
 use crate::audit::{self, Decision};
-use crate::guard::{self, Agent};
+use crate::call::Agent;
+use crate::guard;
 use crate::paths::Paths;
 use crate::pet::{self, Mood};
 use crate::policy::Policy;
@@ -101,7 +102,7 @@ fn script(cwd: &str, home: &str) -> Vec<(&'static str, &'static str, serde_json:
 
 /// Remove only the files openpet itself creates in the demo folder.
 fn reset(paths: &Paths) {
-    for p in [paths.log(), paths.key(), paths.lock(), paths.anchor()] {
+    for p in [paths.anchor(), paths.log(), paths.key(), paths.lock()] {
         let _ = std::fs::remove_file(p);
     }
     let _ = std::fs::create_dir_all(&paths.home);
