@@ -60,11 +60,14 @@ pub struct Wired {
     pub guard: Vec<String>,
     pub react: Vec<String>,
     pub statusline: Vec<String>,
+    /// A guard hook lacks `onFailure: "block"`, so Claude Code runs the call
+    /// when the guard can't.
+    pub fails_open: bool,
 }
 
 pub fn wired(v: &Value) -> Wired {
     let mut w = Wired::default();
-    let mut push = |cmd: &str| {
+    let push = |w: &mut Wired, cmd: &str| {
         if !install::is_openpet_command(cmd) {
             return;
         }
@@ -87,7 +90,10 @@ pub fn wired(v: &Value) -> Wired {
                     .flatten()
                 {
                     if let Some(c) = h.get("command").and_then(Value::as_str) {
-                        push(c);
+                        let guards = w.guard.len();
+                        push(&mut w, c);
+                        let blocks = h.get("onFailure").and_then(Value::as_str) == Some("block");
+                        w.fails_open |= w.guard.len() > guards && !blocks;
                     }
                 }
             }
@@ -98,7 +104,7 @@ pub fn wired(v: &Value) -> Wired {
         .and_then(|s| s.get("command"))
         .and_then(Value::as_str)
     {
-        push(c);
+        push(&mut w, c);
     }
     w
 }
@@ -164,13 +170,26 @@ fn check_settings(out: &mut Vec<Line>, label: &str, path: &Path, claude: bool) -
             ),
         ));
     }
+    if claude && w.fails_open {
+        out.push(line(
+            Level::Fail,
+            format!(
+                "{label}: if the guard can't run, calls go through unchecked. Run `openpet install` again to block them instead."
+            ),
+        ));
+    }
     for cmd in w.guard.iter().chain(&w.react).chain(&w.statusline) {
         let prog = program_of(cmd);
         if !program_exists(&prog) {
             out.push(line(
                 Level::Fail,
                 format!(
-                    "{label}: `{prog}` doesn't exist. The agent treats a hook it can't start as a non-blocking error, so calls go through unguarded. Run `openpet install` again from the openpet you use now."
+                    "{label}: `{prog}` doesn't exist. {} Run `openpet install` again from the openpet you use now.",
+                    if claude && !w.guard.is_empty() && !w.fails_open {
+                        "Claude Code blocks every call until it's back."
+                    } else {
+                        "The agent carries on when a hook can't start, so calls go through unguarded."
+                    }
                 ),
             ));
             break;
@@ -273,6 +292,7 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         dry_run: true,
         replace_statusline: false,
         exe: exe.clone(),
+        home: paths.home.clone(),
     };
     let mut any = false;
     for (label, agent, scope) in [
@@ -382,6 +402,7 @@ mod tests {
             cwd: String::new(),
             tool: "Bash".into(),
             subject: String::new(),
+            cut: None,
             decision: audit::Decision::Allow,
             rule: "x".into(),
             reason: String::new(),
@@ -434,7 +455,7 @@ mod tests {
 
     #[test]
     fn sorts_openpet_commands() {
-        let v = install::wanted(Agent::Claude, "/x/openpet");
+        let v = install::wanted(Agent::Claude, "/x/openpet", None);
         let w = wired(&v);
         assert_eq!(
             (w.guard.len(), w.react.len(), w.statusline.len()),
@@ -451,10 +472,24 @@ mod tests {
         let d = std::env::temp_dir().join(format!("openpet-doctor-{}", std::process::id()));
         let p = d.join("settings.json");
         std::fs::create_dir_all(&d).unwrap();
-        let v = install::wanted(Agent::Claude, "/nowhere/gone/openpet");
+        let v = install::wanted(Agent::Claude, "/nowhere/gone/openpet", None);
         std::fs::write(&p, v.to_string()).unwrap();
         let mut out = Vec::new();
         assert!(check_settings(&mut out, "t", &p, true));
+        assert!(out.iter().any(|l| l.text.contains("blocks every call")));
+
+        // Hooks from openpet 0.2 and before let calls through instead.
+        let mut old = v.clone();
+        let hook = &mut old["hooks"]["PreToolUse"][0]["hooks"][0];
+        hook.as_object_mut().unwrap().remove("onFailure");
+        std::fs::write(&p, old.to_string()).unwrap();
+        let mut old = Vec::new();
+        assert!(check_settings(&mut old, "t", &p, true));
+        assert!(
+            old.iter()
+                .any(|l| l.level == Level::Fail && l.text.contains("go through unchecked"))
+        );
+        assert!(old.iter().any(|l| l.text.contains("unguarded")));
         assert!(
             out.iter()
                 .any(|l| l.level == Level::Fail && l.text.contains("doesn't exist"))

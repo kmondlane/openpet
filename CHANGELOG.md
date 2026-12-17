@@ -2,8 +2,32 @@
 
 ## Unreleased
 
+Security fixes from an adversarial review. **Run `openpet install` again to get
+the first two.** If you have your own `policy.toml`, compare it with
+`openpet policy`: the old `safe-commands` and `read-only` rules are the ones that
+let these through.
+
+- The guard fails closed: Claude Code (2.1.295 or newer) blocks the call if the
+  guard is missing, crashes or times out.
+- The hooks ignore `OPENPET_HOME`, which a project's settings could set, and
+  carry their folder on the command line.
+- `safe-commands` lists exact commands and options. Newlines, redirects,
+  wildcards, `find -delete`, `rg --pre`, `git diff --output` and the like now ask.
+- Reads outside the workspace ask. Paths are checked where they really lead,
+  through links and Windows short names.
+- Deny rules see every string in a call, cleaned of quotes and doubled slashes,
+  and cover every tool that takes a command. openpet's folder is protected
+  wherever it is.
+- New rule `runs-later`: writing git hooks, editor tasks, CI files, `.mcp.json`
+  or `CLAUDE.md` asks.
+- `verify` notices a log that was deleted, cut short or can't be read. Commands
+  too long to log whole keep both ends, their length and a SHA-256. Old logs
+  still verify; older versions of openpet can't read the new entries.
+- The log is locked by the operating system, so a guard that died can't leave a
+  lock behind that blocks calls or lets two write at once.
+- The status line rereads only the end of a long log, and strips escape codes.
 - The pet warns when tool calls ran without the guard (`⚠ N unguarded`), and `openpet doctor` names the sessions. Before, a removed hook or one that couldn't start let calls through with nothing on screen. ([#13](https://github.com/kmondlane/openpet/issues/13))
-- The guard no longer blocks deleting `settings.local.json.openpet-backup`, the backup that openpet 0.1 left next to your settings. The `~/.openpet` folder stays off-limits.
+- The guard asks about deleting `settings.local.json.openpet-backup`, the backup that openpet 0.1 left next to your settings, instead of blocking it. Your settings files stay protected, and the `~/.openpet` folder stays off-limits.
 
 ## 0.2.0
 

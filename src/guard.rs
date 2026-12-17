@@ -5,77 +5,22 @@
 //! Anything that goes wrong (bad input, a bad policy, a log that can't be
 //! written) blocks the call with exit code 2: no record, no action.
 
-use crate::audit::{self, Decision, NewEntry};
+use crate::audit::{self, Cut, Decision, NewEntry};
+use crate::call::{Agent, Call, Target};
 use crate::paths::Paths;
-use crate::policy::Policy;
+use crate::policy::{Policy, Scope};
+use crate::util::{hex, sha256};
 use serde_json::{Value, json};
-use std::io::Read;
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Agent {
-    Claude,
-    Codex,
-}
-
-impl Agent {
-    pub fn parse(s: &str) -> Option<Agent> {
-        match s {
-            "claude" => Some(Agent::Claude),
-            "codex" => Some(Agent::Codex),
-            _ => None,
-        }
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
-        }
-    }
-}
-
-pub struct Call {
-    pub agent: Agent,
-    pub session: String,
-    pub cwd: String,
-    pub tool: String,
-    pub subject: String,
-}
+use std::io::{Read, Write};
 
 const MAX_INPUT: u64 = 8 * 1024 * 1024;
+/// Longer calls are logged as their start and end, with the length and SHA-256
+/// of the whole thing.
 const MAX_SUBJECT_LOGGED: usize = 4000;
+const TAIL_LOGGED: usize = 1000;
 
 fn s(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
-}
-
-/// What the policy matches against for a given tool.
-pub fn subject_of(tool: &str, input: &Value) -> String {
-    let field = |k: &str| match input.get(k) {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Array(a)) => Some(
-            a.iter()
-                .map(|x| {
-                    x.as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| x.to_string())
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        _ => None,
-    };
-    let t = tool.to_ascii_lowercase();
-    let pick = match t.as_str() {
-        "read" | "write" | "edit" | "multiedit" => field("file_path").or_else(|| field("path")),
-        "notebookedit" | "notebookread" => field("notebook_path"),
-        "webfetch" => field("url"),
-        "websearch" => field("query"),
-        "glob" | "grep" => field("path")
-            .map(|p| format!("{p} {}", field("pattern").unwrap_or_default()))
-            .or_else(|| field("pattern")),
-        _ => field("command").or_else(|| field("cmd")),
-    };
-    pick.unwrap_or_else(|| input.to_string())
 }
 
 pub fn parse_call(raw: &str, forced: Option<Agent>) -> Result<Call, String> {
@@ -95,7 +40,7 @@ pub fn parse_call(raw: &str, forced: Option<Agent>) -> Result<Call, String> {
         agent,
         session: s(&v, "session_id"),
         cwd: s(&v, "cwd"),
-        subject: subject_of(&tool, &input),
+        target: Target::of(&tool, &input),
         tool,
     })
 }
@@ -108,18 +53,39 @@ pub fn load_policy(paths: &Paths) -> Result<Policy, String> {
     }
 }
 
+/// Keep the start and the end, so padding can't push the real command off the
+/// record, and enough to check the whole call against later.
+fn shorten(s: &str) -> (String, Option<Cut>) {
+    if s.len() <= MAX_SUBJECT_LOGGED {
+        return (s.to_string(), None);
+    }
+    let mut head = MAX_SUBJECT_LOGGED - TAIL_LOGGED;
+    while !s.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = s.len() - TAIL_LOGGED;
+    while !s.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let short = format!(
+        "{} …[{} bytes cut]… {}",
+        &s[..head],
+        tail - head,
+        &s[tail..]
+    );
+    let cut = Cut {
+        bytes: s.len() as u64,
+        sha256: hex(&sha256(s.as_bytes())),
+    };
+    (short, Some(cut))
+}
+
 /// Decide and record. The entry is written before the decision is returned.
 pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry, String> {
-    let v = policy.decide(&call.tool, &call.subject, &call.cwd);
-    let mut subject = call.subject.clone();
-    if subject.len() > MAX_SUBJECT_LOGGED {
-        let mut cut = MAX_SUBJECT_LOGGED;
-        while !subject.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        subject.truncate(cut);
-        subject.push('…');
-    }
+    let scope = Scope::new(paths, &call.cwd);
+    let v = policy.decide(&call.tool, &call.target, &scope);
+    let (subject, cut) = shorten(&call.target.subject);
+    let subject = crate::util::redact(&subject);
     audit::append(
         paths,
         NewEntry {
@@ -128,6 +94,7 @@ pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry
             cwd: call.cwd.clone(),
             tool: call.tool.clone(),
             subject,
+            cut,
             decision: v.decision,
             rule: v.rule,
             reason: v.reason,
@@ -153,8 +120,21 @@ pub fn hook_output(agent: Agent, e: &audit::Entry) -> Option<Value> {
     }
 }
 
+/// Run the guard so that a crash blocks the call too: Rust exits with 101 after
+/// a panic, and the agent only reads 2 as "blocked".
+fn blocking(f: impl FnOnce() -> i32 + std::panic::UnwindSafe) -> i32 {
+    std::panic::catch_unwind(f).unwrap_or_else(|_| {
+        eprintln!("openpet: blocked, the guard crashed");
+        2
+    })
+}
+
 /// `openpet guard`: returns the process exit code.
 pub fn run(paths: &Paths, forced: Option<Agent>) -> i32 {
+    blocking(std::panic::AssertUnwindSafe(|| guard(paths, forced)))
+}
+
+fn guard(paths: &Paths, forced: Option<Agent>) -> i32 {
     let mut raw = String::new();
     if let Err(e) = std::io::stdin().take(MAX_INPUT).read_to_string(&mut raw) {
         eprintln!("openpet: blocked, can't read hook input: {e}");
@@ -163,15 +143,14 @@ pub fn run(paths: &Paths, forced: Option<Agent>) -> i32 {
     let result = parse_call(&raw, forced).and_then(|call| {
         let policy = load_policy(paths)?;
         let e = judge(paths, &policy, &call)?;
-        Ok((call.agent, e))
+        if let Some(out) = hook_output(call.agent, &e) {
+            // An answer that doesn't arrive would read as an allow.
+            writeln!(std::io::stdout(), "{out}").map_err(|e| format!("can't answer: {e}"))?;
+        }
+        Ok(())
     });
     match result {
-        Ok((agent, e)) => {
-            if let Some(out) = hook_output(agent, &e) {
-                println!("{out}");
-            }
-            0
-        }
+        Ok(()) => 0,
         Err(msg) => {
             eprintln!("openpet: blocked, {msg}");
             2
@@ -188,7 +167,7 @@ mod tests {
         let raw = r#"{"session_id":"abc","cwd":"/w","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"npm test","description":"x"},"tool_use_id":"t1"}"#;
         let c = parse_call(raw, None).unwrap();
         assert_eq!(c.agent, Agent::Claude);
-        assert_eq!(c.subject, "npm test");
+        assert_eq!(c.target.subject, "npm test");
     }
 
     #[test]
@@ -196,7 +175,7 @@ mod tests {
         let raw = r#"{"session_id":"abc","turn_id":"7","cwd":"/w","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":["bash","-lc","git push"]}}"#;
         let c = parse_call(raw, None).unwrap();
         assert_eq!(c.agent, Agent::Codex);
-        assert_eq!(c.subject, "bash -lc git push");
+        assert_eq!(c.target.subject, "bash -lc git push");
         let e = audit::Entry {
             seq: 1,
             ts: String::new(),
@@ -205,6 +184,7 @@ mod tests {
             cwd: String::new(),
             tool: "Bash".into(),
             subject: String::new(),
+            cut: None,
             decision: Decision::Ask,
             rule: "publish".into(),
             reason: "r".into(),
@@ -217,8 +197,45 @@ mod tests {
     }
 
     #[test]
-    fn file_tools_use_the_path() {
-        let v: Value = serde_json::from_str(r#"{"file_path":"/a/b.rs","content":"x"}"#).unwrap();
-        assert_eq!(subject_of("Write", &v), "/a/b.rs");
+    fn a_crash_blocks() {
+        assert_eq!(blocking(|| panic!("test crash")), 2);
+        assert_eq!(blocking(|| 0), 0);
+    }
+
+    #[test]
+    fn padding_cannot_hide_the_end_of_a_command() {
+        let long = format!("echo {} && evil.sh", "é".repeat(5000));
+        let (short, cut) = shorten(&long);
+        assert!(short.starts_with("echo é") && short.ends_with("&& evil.sh"));
+        assert!(short.len() < 4100);
+        let cut = cut.unwrap();
+        assert_eq!(cut.bytes, long.len() as u64);
+        assert_eq!(cut.sha256, hex(&sha256(long.as_bytes())));
+        assert!(shorten("ls").1.is_none());
+    }
+
+    /// Review: a token in a command must not reach the log in clear.
+    #[test]
+    fn tokens_in_commands_are_not_logged_in_clear() {
+        let home = std::env::temp_dir().join(format!("openpet-redact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let paths = Paths::new(home.clone());
+        let token = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let raw = serde_json::json!({
+            "session_id": "s", "cwd": "/w", "tool_name": "Bash",
+            "tool_input": {"command": format!("curl -H 'Authorization: Bearer {token}' https://api.example.com")}
+        })
+        .to_string();
+        let call = parse_call(&raw, None).unwrap();
+        let e = judge(&paths, &Policy::builtin(), &call).unwrap();
+        let log = std::fs::read_to_string(paths.log()).unwrap();
+        assert!(!log.contains(token), "token logged in clear: {log}");
+        assert!(
+            e.subject
+                .contains("curl -H 'Authorization: Bearer [redacted]'"),
+            "{}",
+            e.subject
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

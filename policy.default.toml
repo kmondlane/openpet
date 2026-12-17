@@ -4,11 +4,35 @@
 # (deny > ask > allow), so an allow rule can never open up something a deny
 # rule closes. If nothing matches, `default` applies.
 #
-# A rule matches when the tool name matches one of `tools` ("*" is any tool)
-# and the call's subject matches one of `patterns` (case-insensitive regex).
-# The subject is the Bash/PowerShell command, the file path for
-# Read/Write/Edit, the URL for WebFetch, the patch for Codex's apply_patch,
-# and the raw input for anything else.
+# `tools` lists tool names. "*" is any tool, "@mcp" is any MCP tool and "@shell"
+# is the agent's shell. In an ask or deny rule, "@shell" also covers every other
+# tool that takes a command (Monitor, an MCP terminal).
+#
+# `patterns` are case-insensitive regexes.
+# - Ask and deny rules check them against every string in the call: the command,
+#   the paths, the URL. They also see the call with quotes and doubled slashes
+#   taken out, and the real path behind links and Windows short names. The
+#   contents of a file being written are not checked.
+# - Allow rules check them against the call's subject only: the command, the
+#   file path or the URL.
+#
+# `inside_cwd = true` needs every file the call touches to really be inside the
+# folder the agent works in, with links followed.
+#
+# `[[rule.command]]` (allow rules only) lists exact commands: the first words in
+# `run`, the only options accepted in `flags` ("-#" is a number, as in
+# `head -20`), and what else may follow in `args`:
+#   "none" (the default), "text" (anything), "paths" (files in the workspace) or
+#   "search" (a pattern, then files in the workspace).
+# A command that chains, redirects, expands a wildcard or variable, or uses an
+# option that isn't listed doesn't match, so `default` applies.
+#
+# `except` (ask and deny rules) lists regular expressions for commands the rule
+# leaves alone. One has to match the whole command line, so nothing can be added
+# to it, and it only counts for the agent's own shell. Other rules still apply.
+#
+# openpet's own folder and the agent's hook settings are always off-limits,
+# whatever this file says.
 
 default = "ask"
 
@@ -24,22 +48,27 @@ reason = "The audit log, key and policy are off-limits to the agent."
 [[rule]]
 id = "pet-controls"
 decision = "deny"
-tools = ["Bash", "PowerShell", "exec_command", "shell"]
+tools = ["@shell"]
 patterns = ['\bopenpet(\.exe)?"?\s+(off|mute|rename)\b']
 reason = "Only you can hide, mute or rename your pet."
 
 [[rule]]
 id = "guard-setup"
 decision = "deny"
-tools = ["Bash", "PowerShell", "exec_command", "shell"]
+tools = ["@shell"]
 patterns = ['\bopenpet(\.exe)?"?[^|;&\n]*\s(install|uninstall)\b']
 reason = "Only you can add or remove openpet's hooks."
 
 [[rule]]
 id = "protect-hooks"
 decision = "deny"
-tools = ["Write", "Edit", "MultiEdit", "Bash", "PowerShell", "apply_patch", "exec_command", "shell"]
+tools = ["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch", "@shell", "@mcp"]
 patterns = ['\.claude[\\/]settings(\.local)?\.json', '\.codex[\\/](hooks\.json|config\.toml)', 'disableAllHooks']
+# Deleting the backup that openpet 0.1 left beside the settings file, and only that.
+except = [
+  '''(?:rm|unlink|del|Remove-Item)(?: -f| -Force)? (?:[\w:/\\.~][\w:/\\.~-]*)?\.claude[\\/]settings\.local\.json\.openpet-backup''',
+  '''(?:rm|unlink|del|Remove-Item)(?: -f| -Force)? ["'](?:[\w:/\\.~][\w:/\\.~ -]*)?\.claude[\\/]settings\.local\.json\.openpet-backup["']''',
+]
 reason = "Changing the hook settings would switch openpet off."
 
 [[rule]]
@@ -47,8 +76,8 @@ id = "secrets"
 decision = "deny"
 tools = ["*"]
 patterns = [
-  '(^|[\\/~])\.ssh([\\/]|$)', 'id_(rsa|ed25519|ecdsa)', '\.aws[\\/]credentials',
-  '(^|[\\/\s@])\.env(\.|\b)', '\.npmrc', '\.git-credentials', '\.netrc',
+  '(^|[\\/~:])\.ssh([\\/]|$)', 'id_(rsa|ed25519|ecdsa)', '\.aws[\\/]credentials',
+  '(^|[\\/\s@:])\.env(\.|\b)', '\.npmrc', '\.git-credentials', '\.netrc',
   '\.config[\\/]gh[\\/]hosts', '\.docker[\\/]config\.json',
 ]
 reason = "Reads or moves a secret (SSH keys, cloud or package tokens, .env)."
@@ -63,7 +92,7 @@ reason = "Touches wallet keys or a seed phrase."
 [[rule]]
 id = "pipe-to-shell"
 decision = "deny"
-tools = ["Bash", "PowerShell", "apply_patch", "exec_command", "shell"]
+tools = ["@shell", "apply_patch"]
 patterns = [
   '(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;]*\|\s*(sudo\s+)?(sh|bash|zsh|fish|python3?|node|iex|invoke-expression)\b',
   'base64\s+(-d|--decode)[^|]*\|\s*(sh|bash)',
@@ -74,9 +103,13 @@ reason = "Runs code straight from the internet."
 [[rule]]
 id = "destroy"
 decision = "deny"
-tools = ["Bash", "PowerShell", "exec_command", "shell"]
+tools = ["@shell"]
 patterns = [
   'rm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\s+--force|-r\s+-f|-f\s+-r)\b',
+  # The same with the flags apart, long, or after the path.
+  '\brm\b[^;&|\n]*\s(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)[a-z]*\b',
+  '\brm\b[^;&|\n]*\s(-[a-z]*r[a-z]*|--recursive)\b[^;&|\n]*\s(-[a-z]*f[a-z]*|--force)\b',
+  '\brm\b[^;&|\n]*\s(-[a-z]*f[a-z]*|--force)\b[^;&|\n]*\s(-[a-z]*r[a-z]*|--recursive)\b',
   '\b(remove-item|rm|ri|del|erase|rmdir|rd)\b.*\s-r(e(c(u(r(s(e)?)?)?)?)?)?\b.*\s-fo(r(c(e)?)?)?\b',
   '\b(remove-item|rm|ri|del|erase|rmdir|rd)\b.*\s-fo(r(c(e)?)?)?\b.*\s-r(e(c(u(r(s(e)?)?)?)?)?)?\b',
   '\b(rd|rmdir)\s+/s\b', 'mkfs', '\bdd\s+if=', ':\(\)\s*\{.*\};\s*:',
@@ -87,7 +120,7 @@ reason = "Deletes or overwrites work that can't be recovered."
 [[rule]]
 id = "exfil"
 decision = "deny"
-tools = ["Bash", "PowerShell", "exec_command", "shell"]
+tools = ["@shell"]
 patterns = ['(curl|wget)\b.*(\s-d|--data|\s-F|--form|--upload-file|\s-T)\s', '\bnc\s+-?\w*\s*\S+\s+\d+', 'scp\s+\S+\s+\S+@']
 reason = "Sends local data to another machine."
 
@@ -96,48 +129,147 @@ reason = "Sends local data to another machine."
 [[rule]]
 id = "network"
 decision = "ask"
-tools = ["WebFetch", "WebSearch", "Bash", "PowerShell", "exec_command", "shell"]
+tools = ["WebFetch", "WebSearch", "@shell"]
 patterns = ['https?://', '\b(curl|wget|iwr|invoke-webrequest)\b']
 reason = "Reaches the network."
 
 [[rule]]
 id = "publish"
 decision = "ask"
-tools = ["Bash", "PowerShell", "exec_command", "shell"]
+tools = ["@shell"]
 patterns = ['git\s+push', 'npm\s+publish', 'cargo\s+publish', 'gh\s+(pr|release|repo)\s+(create|merge|delete)']
 reason = "Publishes or changes something outside this machine."
 
 [[rule]]
 id = "install"
 decision = "ask"
-tools = ["Bash", "PowerShell", "exec_command", "shell"]
+tools = ["@shell"]
 patterns = ['\b(npm|pnpm|yarn)\s+(i|install|add)\b', 'pip3?\s+install', 'cargo\s+install', 'brew\s+install', 'apt(-get)?\s+install', 'winget\s+install']
 reason = "Installs software."
+
+[[rule]]
+id = "runs-later"
+decision = "ask"
+tools = ["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch"]
+patterns = [
+  '(^|[\\/\s])\.(git|vscode|husky|cargo|github|devcontainer)[\\/]',
+  '\.claude[\\/](hooks|skills|agents|commands|plugins)\b', '\.mcp\.json', '\.envrc\b',
+  '(^|[\\/\s])(CLAUDE|AGENTS)(\.local|\.override)?\.md\b',
+  # A `!.env` line here makes rg (allowed below) read files it would skip.
+  '(^|[\\/\s])\.(git|rg)?ignore$',
+]
+reason = "Changes a file that other programs run, or that instructs the agent later."
 
 # ---------- allow: fine without asking ----------
 
 [[rule]]
 id = "read-only"
 decision = "allow"
-tools = ["Read", "Glob", "Grep", "LS", "NotebookRead", "TodoWrite", "view_image"]
-patterns = ['.*']
+tools = ["Read", "Glob", "Grep", "LS", "NotebookRead", "view_image"]
+patterns = ['']
+inside_cwd = true
 reason = "Reads inside the workspace."
+
+[[rule]]
+id = "todo"
+decision = "allow"
+tools = ["TodoWrite"]
+patterns = ['']
+reason = "The agent's own to-do list."
 
 [[rule]]
 id = "edit-in-workspace"
 decision = "allow"
 tools = ["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch"]
-patterns = ['.*']
+patterns = ['']
 inside_cwd = true
 reason = "Edits a file inside the workspace."
 
+# Tests and builds run the project's own code, which the agent can write. Only a
+# sandbox under the agent can limit what that code does.
 [[rule]]
 id = "safe-commands"
 decision = "allow"
-tools = ["Bash", "PowerShell", "exec_command", "shell"]
-patterns = [
-  '^\s*(ls|dir|pwd|cat|head|tail|wc|echo|which|type|tree|find|grep|rg)\b[^;&|`$]*$',
-  '^\s*git\s+(status|diff|log|show|branch)\b[^;&|`$]*$',
-  '^\s*(cargo|npm|pnpm|yarn|pytest|go)\s+(test|build|check|fmt|clippy|run\s+(test|lint|build))\b[^;&|`$]*$',
-]
+tools = ["@shell"]
 reason = "A read-only or build command."
+
+[[rule.command]]
+run = ["pwd"]
+
+[[rule.command]]
+run = ["echo"]
+flags = ["-n"]
+args = "text"
+
+[[rule.command]]
+run = ["ls", "dir"]
+flags = ["-1", "-a", "-A", "-l", "-h", "-R", "-t", "-la", "-al", "-lh", "-lah", "-alh", "-lt", "-ltr"]
+args = "paths"
+
+[[rule.command]]
+run = ["cat", "head", "tail", "wc", "which", "type"]
+flags = ["-#", "-n", "-c", "-l", "-w"]
+args = "paths"
+
+[[rule.command]]
+run = ["tree"]
+flags = ["-L", "-a", "-d"]
+args = "paths"
+
+[[rule.command]]
+run = ["find"]
+flags = ["-name", "-iname", "-path", "-type", "-maxdepth", "-mindepth", "-not"]
+args = "paths"
+
+# No -r for grep: it reads hidden files such as .env, which rg skips.
+[[rule.command]]
+run = ["grep"]
+flags = ["-n", "-i", "-l", "-c", "-w", "-v", "-E", "-F", "-o", "-H", "-in", "-ni"]
+args = "search"
+
+[[rule.command]]
+run = ["rg"]
+flags = ["-n", "-i", "-l", "-c", "-w", "-v", "-F", "-o", "-in", "-ni", "--files-with-matches", "--count"]
+args = "search"
+
+[[rule.command]]
+run = ["git status"]
+flags = ["-s", "-b", "-sb", "--short", "--branch", "--porcelain"]
+args = "paths"
+
+[[rule.command]]
+run = ["git diff", "git log", "git show"]
+flags = [
+  "-#", "-n", "-p", "-w", "--", "--oneline", "--stat", "--shortstat", "--cached", "--staged",
+  "--name-only", "--name-status", "--graph", "--all", "--decorate", "--no-color",
+]
+args = "paths"
+
+[[rule.command]]
+run = ["git branch"]
+flags = ["-a", "-r", "-v", "-vv", "--all", "--list", "--show-current"]
+
+[[rule.command]]
+run = ["cargo test", "cargo build", "cargo check", "cargo clippy"]
+flags = [
+  "--", "-q", "-v", "-D", "--all", "--all-features", "--all-targets", "--check", "--lib",
+  "--locked", "--nocapture", "--offline", "--quiet", "--release", "--workspace",
+]
+args = "text"
+
+# No names after these: rustfmt would rewrite any file it is given.
+[[rule.command]]
+run = ["cargo fmt"]
+flags = ["--", "--all", "--check"]
+
+[[rule.command]]
+run = ["go test", "go build", "go vet", "pytest"]
+flags = ["-q", "-v", "-vv", "-x", "-race", "-short"]
+args = "paths"
+
+[[rule.command]]
+run = [
+  "npm test", "npm run test", "npm run lint", "npm run build",
+  "pnpm test", "pnpm run test", "pnpm run lint", "pnpm run build",
+  "yarn test", "yarn run test", "yarn run lint", "yarn run build",
+]

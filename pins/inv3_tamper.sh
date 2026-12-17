@@ -14,4 +14,11 @@ if "$BIN" verify --home "$HOME_DIR" >/dev/null; then fail "an edited entry was n
 cp "$HOME_DIR/orig" "$HOME_DIR/audit.jsonl"
 sed -i.bak '2d' "$HOME_DIR/audit.jsonl"
 if "$BIN" verify --home "$HOME_DIR" >/dev/null; then fail "a deleted entry was not caught"; fi
-echo "ok: edit and deletion both caught by verify"
+
+cp "$HOME_DIR/orig" "$HOME_DIR/audit.jsonl"
+sed -i.bak '3d' "$HOME_DIR/audit.jsonl"
+if "$BIN" verify --home "$HOME_DIR" >/dev/null; then fail "cutting off the end was not caught"; fi
+
+rm "$HOME_DIR/audit.jsonl"
+if "$BIN" verify --home "$HOME_DIR" >/dev/null; then fail "deleting the log was not caught"; fi
+echo "ok: an edit, a deletion, a cut-off end and a deleted log are all caught by verify"

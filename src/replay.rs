@@ -6,8 +6,9 @@
 //! reads: nothing is written to the audit log, and no call is run.
 
 use crate::audit::Decision;
-use crate::guard::subject_of;
-use crate::policy::Policy;
+use crate::call::{Target, is_shell};
+use crate::paths::Paths;
+use crate::policy::{Policy, Scope};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -22,15 +23,7 @@ pub struct Call {
     pub session: String,
     pub cwd: String,
     pub tool: String,
-    pub subject: String,
-}
-
-/// Shell tools: these are where most of an agent's work happens.
-pub fn is_shell(tool: &str) -> bool {
-    matches!(
-        tool.to_ascii_lowercase().as_str(),
-        "bash" | "powershell" | "exec_command" | "shell" | "local_shell"
-    )
+    pub target: Target,
 }
 
 fn jsonl_under(root: &Path, days: u64) -> Vec<PathBuf> {
@@ -115,7 +108,7 @@ pub fn read_claude(root: &Path, days: u64) -> Vec<Call> {
                     source: "claude",
                     session: str_of(&v, "sessionId"),
                     cwd: str_of(&v, "cwd"),
-                    subject: subject_of(&tool, &input),
+                    target: Target::of(&tool, &input),
                     tool,
                 });
             }
@@ -156,7 +149,7 @@ pub fn read_codex(root: &Path, days: u64) -> Vec<Call> {
                         source: "codex",
                         session: session.clone(),
                         cwd: if wd.is_empty() { cwd.clone() } else { wd },
-                        subject: subject_of(&tool, &input),
+                        target: Target::of(&tool, &input),
                         tool,
                     });
                 }
@@ -167,7 +160,7 @@ pub fn read_codex(root: &Path, days: u64) -> Vec<Call> {
                         source: "codex",
                         session: session.clone(),
                         cwd: if wd.is_empty() { cwd.clone() } else { wd },
-                        subject: subject_of("local_shell", &action),
+                        target: Target::of("local_shell", &action),
                         tool: "local_shell".into(),
                     });
                 }
@@ -177,7 +170,7 @@ pub fn read_codex(root: &Path, days: u64) -> Vec<Call> {
                         source: "codex",
                         session: session.clone(),
                         cwd: cwd.clone(),
-                        subject: str_of(&p, "input"),
+                        target: Target::of(&tool, p.get("input").unwrap_or(&Value::Null)),
                         tool,
                     });
                 }
@@ -208,7 +201,7 @@ pub fn read_calls_file(path: &Path) -> Result<Vec<Call>, String> {
             source: "file",
             session: str_of(&v, "session"),
             cwd: str_of(&v, "cwd"),
-            subject: subject_of(&tool, &input),
+            target: Target::of(&tool, &input),
             tool,
         });
     }
@@ -242,21 +235,21 @@ pub struct Scored {
     pub by_rule: BTreeMap<String, (Decision, usize, String)>,
 }
 
-pub fn score(policy: &Policy, calls: &[Call]) -> Scored {
+pub fn score(policy: &Policy, paths: &Paths, calls: &[Call]) -> Scored {
     let mut s = Scored {
         all: Tally::default(),
         shell: Tally::default(),
         by_rule: BTreeMap::new(),
     };
     for c in calls {
-        let v = policy.decide(&c.tool, &c.subject, &c.cwd);
+        let v = policy.decide(&c.tool, &c.target, &Scope::new(paths, &c.cwd));
         s.all.add(v.decision);
         if is_shell(&c.tool) {
             s.shell.add(v.decision);
         }
         s.by_rule
             .entry(v.rule)
-            .or_insert((v.decision, 0, c.subject.clone()))
+            .or_insert((v.decision, 0, c.target.subject.clone()))
             .1 += 1;
     }
     s
@@ -339,7 +332,7 @@ mod tests {
         fs::write(dir.join("a.jsonl"), format!("{line}\n{line}\n")).unwrap();
         let calls = read_claude(&root, 3650);
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].subject, "cargo test");
+        assert_eq!(calls[0].target.subject, "cargo test");
         assert_eq!(calls[0].cwd, "/w");
         fs::remove_dir_all(root).ok();
     }
@@ -358,7 +351,7 @@ mod tests {
         let calls = read_codex(&root, 3650);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tool, "shell");
-        assert_eq!(calls[0].subject, "git status");
+        assert_eq!(calls[0].target.subject, "git status");
         assert_eq!(calls[0].cwd, "/w");
         fs::remove_dir_all(root).ok();
     }
@@ -371,24 +364,27 @@ mod tests {
                 session: "s".into(),
                 cwd: "/w".into(),
                 tool: "Bash".into(),
-                subject: "cargo test".into(),
+                target: Target::of("Bash", &serde_json::json!({"command": "cargo test"})),
             },
             Call {
                 source: "file",
                 session: "s".into(),
                 cwd: "/w".into(),
                 tool: "Bash".into(),
-                subject: "git push origin main".into(),
+                target: Target::of(
+                    "Bash",
+                    &serde_json::json!({"command": "git push origin main"}),
+                ),
             },
             Call {
                 source: "file",
                 session: "s".into(),
                 cwd: "/w".into(),
                 tool: "Read".into(),
-                subject: "/w/README.md".into(),
+                target: Target::of("Read", &serde_json::json!({"file_path": "/w/README.md"})),
             },
         ];
-        let s = score(&Policy::builtin(), &calls);
+        let s = score(&Policy::builtin(), &Paths::new("/h".into()), &calls);
         assert_eq!((s.all.allow, s.all.ask, s.all.deny), (2, 1, 0));
         assert_eq!(s.shell.total(), 2);
         assert_eq!(s.by_rule["publish"].1, 1);
