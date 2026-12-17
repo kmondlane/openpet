@@ -20,7 +20,11 @@ are the same as in 0.3.0. If you have your own `policy.toml`, compare it with
   keeps every place a line may have moved to, not only the last. Past 16 places
   the line counts as not fully read, which never allows.
 - `git clean` with `-f` or `--force` in any flag group (`-f`, `-fd`, `-fdx`,
-  `-xdf`, also after `git -C dir`) is denied by `destroy` (#36).
+  `-xdf`) is denied by `destroy` (#36). So is the same after any of git's own
+  options (`-C dir`, `--work-tree dir`, `-p`), with `--force` cut short to
+  `--f` (git accepts that), through an inline alias
+  (`git -c alias.c=clean c -fdx`), or with `clean.requireForce` turned off
+  earlier on the same line (#41).
 - `dd` with `if=` or `of=` anywhere after it is denied by `destroy` (#36).
   Before, only `dd if=` was.
 - `find … -delete` is denied by `destroy`, like `rm -rf` (#37).
@@ -29,7 +33,9 @@ are the same as in 0.3.0. If you have your own `policy.toml`, compare it with
   denied by `destroy` and every other PowerShell pattern applies to them too
   (#36).
 - `[scriptblock]::Create(…)` and `InvokeScript(…)` around a download are
-  denied by `pipe-to-shell`, as `iex` already was (#36).
+  denied by `pipe-to-shell`, as `iex` already was (#36), and so are
+  `[System.Management.Automation.ScriptBlock]::Create(…)` and
+  `NewScriptBlock(…)` (#41).
 - Ask and deny rules that name an MCP server also cover that server when a
   plugin brings it: a rule for `server = "github"` now covers
   `mcp__plugin_engineering_github__…` (#38). The built-in rules and packs
@@ -46,11 +52,19 @@ are the same as in 0.3.0. If you have your own `policy.toml`, compare it with
   server; write `server = "plugin_*_github"` to allow it. Until then its tools
   ask.
 - A line that moves through more than 16 places.
+- A wildcard, brace or variable in the folder or file name
+  (`cd ~/.aw?; cat credentials`), or a line long enough that openpet stops
+  spelling it out (about 400 spellings). Following `cd` doesn't change this.
+- `git config clean.requireForce false` as a call of its own, followed later by
+  `git clean -d`, and git settings passed in `GIT_CONFIG_*` variables.
+- A download kept in a variable and run on a later statement
+  (`$c = irm URL; iex $c`, or the same with a scriptblock).
 
 ### First run and CLI
 
-- `openpet --help` is grouped and starts with the commands that only read
-  (replay, scan, demo, explain). `openpet help CMD` and `openpet CMD --help`
+- `openpet --help` is grouped and starts with the commands to try first:
+  replay, scan and explain, which only read, and the demo, which writes only to
+  its own folder. `openpet help CMD` and `openpet CMD --help`
   show one command (#33).
 - Unknown options, missing values and extra words are errors with a hint
   ("Did you mean `--days`?"), and a mistyped command suggests the closest one.
