@@ -11,10 +11,14 @@
 # `patterns` are case-insensitive regexes.
 # - Ask and deny rules check them against every string in the call: the command,
 #   the paths, the URL. They also see the call with quotes and doubled slashes
-#   taken out, and the real path behind links and Windows short names. The
-#   contents of a file being written are not checked.
+#   taken out, and the real path behind links and Windows short names. A shell
+#   command is also read the way the shell would run it: variables set on the
+#   line filled in, wrappers like `sudo` and `env` taken off, and code handed to
+#   `bash -c`, `eval`, a heredoc, `python -c` or `pwsh -EncodedCommand` read as
+#   the command it is. The contents of a file being written are not checked.
 # - Allow rules check them against the call's subject only: the command, the
-#   file path or the URL.
+#   file path or the URL. For a shell, every command on the line has to match,
+#   and a line openpet can't fully read is never allowed.
 #
 # `inside_cwd = true` needs every file the call touches to really be inside the
 # folder the agent works in, with links followed.
