@@ -62,6 +62,9 @@ pub fn parse(rest: &[String], exe: String, home: PathBuf) -> Result<Opts, String
             "--dir" => dir = Some(PathBuf::from(it.next().ok_or("--dir needs a folder")?)),
             "--dry-run" => dry_run = true,
             "--replace-statusline" => replace_statusline = true,
+            other if !other.starts_with('-') => {
+                return Err(crate::cli::unsupported_agent(other));
+            }
             other => return Err(format!("unknown option `{other}`")),
         }
     }
