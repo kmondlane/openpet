@@ -138,6 +138,38 @@ mod tests {
 }
 
 /// Days from 1970-01-01 for a civil date. Inverse of civil_from_days.
+/// Tokens taken out of text bound for the log. The log is for seeing what the
+/// agent did, and a token in it would outlive the session it was for. Keeps
+/// the kind of token so the entry still says what happened.
+pub fn redact(s: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"(?i)",
+            // Known token shapes.
+            r"(?P<k>\b(?:sk-ant-|sk-proj-|sk-|ghp_|gho_|ghs_|ghu_|ghr_|github_pat_|glpat-|xox[abposr]-|AKIA|ASIA|AIza))[A-Za-z0-9_\-]{12,}",
+            r"|(?P<k2>\b(?:hf_|npm_))[A-Za-z0-9]{20,}",
+            // Authorization headers and bearer tokens.
+            r"|(?P<h>\b(?:authorization|x-api-key|api-key|private-token)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?)[^\s'\x22]+",
+            r"|(?P<b>\bbearer\s+)[^\s'\x22]+",
+            // name=value for names that hold secrets.
+            r"|(?P<n>\b[A-Z0-9_]*(?:password|passwd|secret|token|api_?key|access_?key)[A-Z0-9_]*=)[^\s'\x22&;]+",
+            // user:password@ in URLs.
+            r"|(?P<u>://[^/\s:@]+:)[^/\s@]+@",
+        ))
+        .expect("redact pattern")
+    });
+    re.replace_all(s, |c: &regex::Captures| {
+        let keep = ["k", "k2", "h", "b", "n", "u"]
+            .iter()
+            .find_map(|g| c.name(g))
+            .map_or("", |m| m.as_str());
+        let tail = if c.name("u").is_some() { "@" } else { "" };
+        format!("{keep}[redacted]{tail}")
+    })
+    .into_owned()
+}
+
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -170,5 +202,42 @@ mod parse_tests {
     fn round_trip() {
         let ms = 1_797_185_400_123u128;
         assert_eq!(parse_rfc3339_ms(&rfc3339_ms(ms)), Some(ms));
+    }
+
+    #[test]
+    fn redact_takes_out_tokens_and_keeps_the_rest() {
+        let cases = [
+            (
+                "git push https://kris:ghp_abcdefghijklmnopqrstuvwxyz0123@github.com/x",
+                "git push https://kris:[redacted]@github.com/x",
+            ),
+            (
+                "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123",
+                "export GITHUB_TOKEN=[redacted]",
+            ),
+            (
+                "aws s3 ls # AKIAABCDEFGHIJKLMNOP",
+                "aws s3 ls # AKIA[redacted]",
+            ),
+            (
+                "curl -H 'x-api-key: abc123' u",
+                "curl -H 'x-api-key: [redacted]' u",
+            ),
+            (
+                "psql postgres://u:hunter2@db/x",
+                "psql postgres://u:[redacted]@db/x",
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(redact(input), want, "{input}");
+        }
+        for plain in [
+            "cargo test -q",
+            "npm_config_registry=x npm i",
+            "pip install scikit-learn",
+            "rm -rf ~/projects",
+        ] {
+            assert_eq!(redact(plain), plain);
+        }
     }
 }
