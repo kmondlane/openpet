@@ -21,17 +21,64 @@ const ONCE_FOR_MS: u128 = 10 * 60 * 1000;
 /// them: the script it runs may have changed, or openpet couldn't read it all.
 const NOT_FOR_ALWAYS: [&str; 2] = ["agent-script", "unparsed"];
 
+/// One call you allowed: the tool, the call, the folder it runs in and the
+/// rule that asked. A grant covers that ask there, and nothing else.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Always {
     pub tool: String,
     pub subject: String,
+    /// Where it runs. Empty never matches.
+    #[serde(default)]
+    pub place: String,
+    /// The rule that asked. Empty never matches.
+    #[serde(default)]
+    pub rule: String,
     pub added_ms: u128,
 }
 
-fn key(tool: &str, subject: &str) -> String {
-    let mut b = tool.to_ascii_lowercase().into_bytes();
-    b.push(0);
-    b.extend_from_slice(subject.as_bytes());
+/// The ask a grant is for. `asks` is every ask rule that matched the call:
+/// a grant only covers a call that asks for its one reason.
+pub struct Asked<'a> {
+    pub tool: &'a str,
+    pub subject: &'a str,
+    pub place: &'a str,
+    pub asks: &'a [&'a str],
+}
+
+impl Asked<'_> {
+    fn only(&self, rule: &str) -> bool {
+        !rule.is_empty() && self.asks.iter().all(|r| *r == rule)
+    }
+    fn is(&self, a: &Always) -> bool {
+        a.tool.eq_ignore_ascii_case(self.tool)
+            && a.subject == self.subject
+            && !a.place.is_empty()
+            && a.place == self.place
+            && self.only(&a.rule)
+    }
+}
+
+/// Where a call runs: its `workdir` if it has one, else the session's folder.
+pub fn place(cwd: &str, t: &Target) -> String {
+    let base = std::path::Path::new(cwd);
+    match t.command.as_ref().and_then(|c| c.workdir.as_deref()) {
+        Some(w) => base.join(w).display().to_string(),
+        None => base.display().to_string(),
+    }
+}
+
+/// Whether a grant may cover this call at all. A shell call with options
+/// beyond its command (a sandbox switch, say) is not the call you allowed.
+pub fn grantable(t: &Target) -> bool {
+    t.command.as_ref().is_none_or(|c| c.plain)
+}
+
+fn key(a: &Asked, rule: &str) -> String {
+    let mut b = a.tool.to_ascii_lowercase().into_bytes();
+    for part in [a.place, rule, a.subject] {
+        b.push(0);
+        b.extend_from_slice(part.as_bytes());
+    }
     hex(&sha256(&b))
 }
 
@@ -43,18 +90,21 @@ fn always_file(paths: &Paths) -> PathBuf {
     paths.home.join("allowed.json")
 }
 
-pub fn grant_once(paths: &Paths, tool: &str, subject: &str, now: u128) -> Result<(), String> {
+pub fn grant_once(paths: &Paths, a: &Asked, rule: &str, now: u128) -> Result<(), String> {
     let dir = once_dir(paths);
     std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
-    let f = dir.join(key(tool, subject));
+    let f = dir.join(key(a, rule));
     std::fs::write(&f, (now + ONCE_FOR_MS).to_string())
         .map_err(|e| format!("can't write {}: {e}", f.display()))
 }
 
 /// Use up an allow-once. Removing the file is the claim, so two calls at the
 /// same moment can't both use one grant.
-fn take_once(paths: &Paths, tool: &str, subject: &str, now: u128) -> bool {
-    let f = once_dir(paths).join(key(tool, subject));
+fn take_once(paths: &Paths, a: &Asked, rule: &str, now: u128) -> bool {
+    if !a.only(rule) {
+        return false;
+    }
+    let f = once_dir(paths).join(key(a, rule));
     let Ok(body) = std::fs::read_to_string(&f) else {
         return false;
     };
@@ -64,11 +114,12 @@ fn take_once(paths: &Paths, tool: &str, subject: &str, now: u128) -> bool {
     body.trim().parse::<u128>().is_ok_and(|until| now <= until)
 }
 
-fn once_waiting(paths: &Paths, tool: &str, subject: &str, now: u128) -> bool {
-    std::fs::read_to_string(once_dir(paths).join(key(tool, subject)))
-        .ok()
-        .and_then(|b| b.trim().parse::<u128>().ok())
-        .is_some_and(|until| now <= until)
+fn once_waiting(paths: &Paths, a: &Asked, rule: &str, now: u128) -> bool {
+    a.only(rule)
+        && std::fs::read_to_string(once_dir(paths).join(key(a, rule)))
+            .ok()
+            .and_then(|b| b.trim().parse::<u128>().ok())
+            .is_some_and(|until| now <= until)
 }
 
 pub fn always(paths: &Paths) -> Vec<Always> {
@@ -89,19 +140,17 @@ fn save_always(paths: &Paths, list: &[Always]) -> Result<(), String> {
         .map_err(|e| format!("can't write {}: {e}", f.display()))
 }
 
-fn covered_always(paths: &Paths, tool: &str, subject: &str) -> bool {
-    always(paths)
-        .iter()
-        .any(|a| a.tool.eq_ignore_ascii_case(tool) && a.subject == subject)
+fn covered_always(paths: &Paths, a: &Asked, rule: &str) -> bool {
+    !NOT_FOR_ALWAYS.contains(&rule) && always(paths).iter().any(|g| g.rule == rule && a.is(g))
 }
 
-/// Turn an ask into an allow when you allowed this exact call. Anything else
-/// passes through as it was.
-pub fn apply(paths: &Paths, tool: &str, subject: &str, v: Verdict, now: u128) -> Verdict {
+/// Turn an ask into an allow when you allowed this exact call, in this
+/// folder, for this reason. Anything else passes through as it was.
+pub fn apply(paths: &Paths, a: &Asked, v: Verdict, now: u128) -> Verdict {
     if v.decision != Decision::Ask {
         return v;
     }
-    if !NOT_FOR_ALWAYS.contains(&v.rule.as_str()) && covered_always(paths, tool, subject) {
+    if covered_always(paths, a, &v.rule) {
         return Verdict {
             decision: Decision::Allow,
             rule: "allow-always".into(),
@@ -111,7 +160,7 @@ pub fn apply(paths: &Paths, tool: &str, subject: &str, v: Verdict, now: u128) ->
             ),
         };
     }
-    if take_once(paths, tool, subject, now) {
+    if take_once(paths, a, &v.rule, now) {
         return Verdict {
             decision: Decision::Allow,
             rule: "allow-once".into(),
@@ -218,13 +267,19 @@ pub fn explain(paths: &Paths, policy: &Policy, rest: &[String]) -> i32 {
     let scope = Scope::new(paths, &a.cwd);
     let e = policy.explain(&a.tool, &t, &scope);
     let now = now_unix_ms();
-    let standing = if e.verdict.decision != Decision::Ask {
+    let asks = asks_of(&e);
+    let place = place(&a.cwd, &t);
+    let asked = Asked {
+        tool: &a.tool,
+        subject: &t.subject,
+        place: &place,
+        asks: &asks,
+    };
+    let standing = if e.verdict.decision != Decision::Ask || !grantable(&t) {
         None
-    } else if !NOT_FOR_ALWAYS.contains(&e.verdict.rule.as_str())
-        && covered_always(paths, &a.tool, &t.subject)
-    {
+    } else if covered_always(paths, &asked, &e.verdict.rule) {
         Some("allow-always")
-    } else if once_waiting(paths, &a.tool, &t.subject, now) {
+    } else if once_waiting(paths, &asked, &e.verdict.rule, now) {
         Some("allow-once")
     } else {
         None
@@ -286,6 +341,15 @@ pub fn explain(paths: &Paths, policy: &Policy, rest: &[String]) -> i32 {
     0
 }
 
+/// The ask rules that matched, by id.
+pub fn asks_of<'p>(e: &crate::policy::Explained<'p>) -> Vec<&'p str> {
+    e.matched
+        .iter()
+        .filter(|r| r.decision == Decision::Ask)
+        .map(|r| r.id.as_str())
+        .collect()
+}
+
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -302,10 +366,12 @@ pub fn run(paths: &Paths, policy: &Policy, rest: &[String]) -> i32 {
             }
             for (i, a) in list.iter().enumerate() {
                 println!(
-                    "  {:>3}  {:<10} {}",
+                    "  {:>3}  {:<10} {}  (in {}, asked by `{}`)",
                     i + 1,
                     a.tool,
-                    crate::util::one_line(&a.subject, 120)
+                    crate::util::one_line(&a.subject, 120),
+                    crate::util::one_line(&a.place, 80),
+                    a.rule
                 );
             }
             0
@@ -343,7 +409,8 @@ pub fn run(paths: &Paths, policy: &Policy, rest: &[String]) -> i32 {
                     return 2;
                 }
             };
-            let v = policy.decide(&a.tool, &t, &Scope::new(paths, &a.cwd));
+            let e = policy.explain(&a.tool, &t, &Scope::new(paths, &a.cwd));
+            let v = e.verdict.clone();
             match v.decision {
                 Decision::Deny => {
                     eprintln!(
@@ -361,6 +428,21 @@ pub fn run(paths: &Paths, policy: &Policy, rest: &[String]) -> i32 {
                 }
                 Decision::Ask => {}
             }
+            let asks = asks_of(&e);
+            let place = place(&a.cwd, &t);
+            let asked = Asked {
+                tool: &a.tool,
+                subject: &t.subject,
+                place: &place,
+                asks: &asks,
+            };
+            if !grantable(&t) || !asked.only(&v.rule) {
+                eprintln!(
+                    "openpet: this call asks for more than one reason ({}), or has options beyond its command, so a grant can't cover it. Answer it where the agent asks.",
+                    asks.join(", ")
+                );
+                return 1;
+            }
             if sub == "always" && NOT_FOR_ALWAYS.contains(&v.rule.as_str()) {
                 eprintln!(
                     "openpet: this asks because of `{}`: {} That can change from one run to the next, so use `allow once` instead.",
@@ -369,7 +451,7 @@ pub fn run(paths: &Paths, policy: &Policy, rest: &[String]) -> i32 {
                 return 1;
             }
             let done = if sub == "once" {
-                grant_once(paths, &a.tool, &t.subject, now_unix_ms()).map(|_| {
+                grant_once(paths, &asked, &v.rule, now_unix_ms()).map(|_| {
                     "Allowed once, for the next 10 minutes. The agent can run it now.".to_string()
                 })
             } else {
@@ -377,17 +459,15 @@ pub fn run(paths: &Paths, policy: &Policy, rest: &[String]) -> i32 {
                 let new = Always {
                     tool: a.tool.clone(),
                     subject: t.subject.clone(),
+                    place: place.clone(),
+                    rule: v.rule.clone(),
                     added_ms: now_unix_ms(),
                 };
-                if !list
-                    .iter()
-                    .any(|x| x.tool.eq_ignore_ascii_case(&new.tool) && x.subject == new.subject)
-                {
+                if !list.iter().any(|x| x.rule == new.rule && asked.is(x)) {
                     list.push(new);
                 }
                 save_always(paths, &list).map(|_| {
-                    "Allowed always: exactly this call, nothing added to it. `openpet allow list` shows them."
-                        .to_string()
+                    format!("Allowed always: exactly this call, in {place}, when only `{}` asks. `openpet allow list` shows them.", v.rule)
                 })
             };
             match done {
@@ -434,35 +514,67 @@ mod tests {
         }
     }
 
+    fn at<'a>(tool: &'a str, subject: &'a str, asks: &'a [&'a str]) -> Asked<'a> {
+        Asked {
+            tool,
+            subject,
+            place: "/w",
+            asks,
+        }
+    }
+
     #[test]
     fn once_is_used_up_and_runs_out() {
         let p = tmp();
         let now = 1_000_000;
-        grant_once(&p, "Bash", "npm install x", now).unwrap();
+        let install = ["install"];
+        grant_once(&p, &at("Bash", "npm install x", &install), "install", now).unwrap();
         // Another call, or the same one through another tool, doesn't use it.
         assert_eq!(
-            apply(&p, "Bash", "npm install y", ask("install"), now).decision,
+            apply(
+                &p,
+                &at("Bash", "npm install y", &install),
+                ask("install"),
+                now
+            )
+            .decision,
             Decision::Ask
         );
         assert_eq!(
-            apply(&p, "PowerShell", "npm install x", ask("install"), now).decision,
+            apply(
+                &p,
+                &at("PowerShell", "npm install x", &install),
+                ask("install"),
+                now
+            )
+            .decision,
             Decision::Ask
         );
-        let v = apply(&p, "bash", "npm install x", ask("install"), now + 1);
+        let v = apply(
+            &p,
+            &at("bash", "npm install x", &install),
+            ask("install"),
+            now + 1,
+        );
         assert_eq!(
             (v.decision, v.rule.as_str()),
             (Decision::Allow, "allow-once")
         );
         assert_eq!(
-            apply(&p, "Bash", "npm install x", ask("install"), now + 2).decision,
+            apply(
+                &p,
+                &at("Bash", "npm install x", &install),
+                ask("install"),
+                now + 2
+            )
+            .decision,
             Decision::Ask
         );
-        grant_once(&p, "Bash", "npm install x", now).unwrap();
+        grant_once(&p, &at("Bash", "npm install x", &install), "install", now).unwrap();
         assert_eq!(
             apply(
                 &p,
-                "Bash",
-                "npm install x",
+                &at("Bash", "npm install x", &install),
                 ask("install"),
                 now + ONCE_FOR_MS + 1
             )
@@ -481,42 +593,106 @@ mod tests {
             &[Always {
                 tool: "Bash".into(),
                 subject: "npm install x".into(),
+                place: "/w".into(),
+                rule: "install".into(),
                 added_ms: 0,
             }],
         )
         .unwrap();
-        let v = apply(&p, "Bash", "npm install x", ask("install"), 0);
+        let install = ["install"];
+        let v = apply(
+            &p,
+            &at("Bash", "npm install x", &install),
+            ask("install"),
+            0,
+        );
         assert_eq!(
             (v.decision, v.rule.as_str()),
             (Decision::Allow, "allow-always")
         );
-        assert_eq!(
-            apply(&p, "Bash", "npm install x; rm -rf ~", ask("install"), 0).decision,
-            Decision::Ask
-        );
-        assert_eq!(
-            apply(&p, "Bash", "npm install x ", ask("install"), 0).decision,
-            Decision::Ask
-        );
+        for subject in ["npm install x; rm -rf ~", "npm install x "] {
+            assert_eq!(
+                apply(&p, &at("Bash", subject, &install), ask("install"), 0).decision,
+                Decision::Ask
+            );
+        }
         // What the command runs may have changed since.
-        assert_eq!(
-            apply(&p, "Bash", "npm install x", ask("agent-script"), 0).decision,
-            Decision::Ask
-        );
-        assert_eq!(
-            apply(&p, "Bash", "npm install x", ask("unparsed"), 0).decision,
-            Decision::Ask
-        );
+        for rule in ["agent-script", "unparsed"] {
+            assert_eq!(
+                apply(&p, &at("Bash", "npm install x", &install), ask(rule), 0).decision,
+                Decision::Ask
+            );
+        }
         let deny = Verdict {
             decision: Decision::Deny,
             rule: "destroy".into(),
             reason: "r".into(),
         };
-        grant_once(&p, "Bash", "npm install x", 0).unwrap();
+        grant_once(&p, &at("Bash", "npm install x", &install), "install", 0).unwrap();
         assert_eq!(
-            apply(&p, "Bash", "npm install x", deny, 0).decision,
+            apply(&p, &at("Bash", "npm install x", &install), deny, 0).decision,
             Decision::Deny
         );
+        let _ = std::fs::remove_dir_all(&p.home);
+    }
+
+    /// Review: a grant is for one call, in one folder, for one reason.
+    #[test]
+    fn a_grant_covers_its_folder_and_its_reason_only() {
+        let p = tmp();
+        save_always(
+            &p,
+            &[Always {
+                tool: "Bash".into(),
+                subject: "git push origin main".into(),
+                place: "/w".into(),
+                rule: "publish".into(),
+                added_ms: 0,
+            }],
+        )
+        .unwrap();
+        let publish = ["publish"];
+        let in_b = Asked {
+            place: "/other",
+            ..at("Bash", "git push origin main", &publish)
+        };
+        assert_eq!(apply(&p, &in_b, ask("publish"), 0).decision, Decision::Ask);
+        // Asked for another reason too: the grant doesn't answer that one.
+        let two = ["publish", "network"];
+        assert_eq!(
+            apply(
+                &p,
+                &at("Bash", "git push origin main", &two),
+                ask("publish"),
+                0
+            )
+            .decision,
+            Decision::Ask
+        );
+        // The same call asked by another rule.
+        let net = ["network"];
+        assert_eq!(
+            apply(
+                &p,
+                &at("Bash", "git push origin main", &net),
+                ask("network"),
+                0
+            )
+            .decision,
+            Decision::Ask
+        );
+        // A workdir moves the call somewhere else.
+        let t = Target::of(
+            "shell",
+            &json!({"command": "git push origin main", "workdir": "/b"}),
+        );
+        assert_eq!(place("/w", &t), "/b");
+        // Options beyond the command can't be granted.
+        let t = Target::of(
+            "Bash",
+            &json!({"command": "git push origin main", "dangerouslyDisableSandbox": true}),
+        );
+        assert!(!grantable(&t));
         let _ = std::fs::remove_dir_all(&p.home);
     }
 

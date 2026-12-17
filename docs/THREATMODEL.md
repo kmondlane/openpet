@@ -88,7 +88,8 @@ every way the promise could break.
 ## Known gaps (honest list)
 
 - **Allowed calls are matched by their exact text.** `openpet allow always`
-  covers one exact call through one tool. The grant is only as safe as that
+  covers one exact call through one tool, in one folder, when the one rule it
+  was given for is the only one that asks. The grant is only as safe as that
   text: allowing `./build.sh` always lets the file run whatever it says later
   (unless the agent wrote it this session, which still asks). The grants live in
   openpet's folder, which the agent can't touch, and the agent can't run
