@@ -169,6 +169,8 @@ approval flow (it is still logged). Deny is enforced.
 | `openpet` / `openpet watch` | Quill, the live feed, chain status, the lens |
 | `openpet guard [--agent claude\|codex]` | The hook. JSON in on stdin, decision out |
 | `openpet verify [--expect HEAD]` | Check the chain. Exit 1 if broken. `--expect` checks a head you wrote down earlier, which also catches someone replacing the whole folder |
+| `openpet export [--format jsonl\|sarif] [--since DATE\|Nd] [--out FILE]` | The log for a dashboard or compliance tool. JSONL is a header (first and last entry, the head, a fingerprint of the key) then the entries as logged; SARIF lists what was asked about or blocked. Only an intact log is exported. It holds every command as logged, so keep it private |
+| `openpet verify --export FILE [--expect HEAD]` | Check an export. With the key that signed it, every MAC; without, that the entries link up to the head, which you compare with one you trust |
 | `openpet demo` | The scripted attack |
 | `openpet statusline` | Your pet under Claude Code's prompt: sprite, speech bubble, name, counts |
 | `openpet card` | Your pet's card: name, rarity, look, stats |
