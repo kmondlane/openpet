@@ -93,7 +93,11 @@ pub fn gemini_call(tool: &str, input: &Value) -> (String, Value) {
         }
         "glob" | "grep_search" | "search_file_content" => {
             put("pattern", get("pattern"));
-            put("path", get("dir_path"));
+            // Older Gemini CLI versions call the folder `path`.
+            let dir = get("dir_path");
+            put("path", if dir.is_null() { get("path") } else { dir });
+            // A search's file filter is the `glob` the policy checks.
+            put("glob", get("include"));
             if tool == "glob" { "Glob" } else { "Grep" }
         }
         "google_web_search" => {
@@ -407,6 +411,27 @@ mod tests {
 
     /// Issue #19: Gemini CLI's BeforeTool input, with the base fields its
     /// hooks reference lists, is read as the policy's own tools.
+    /// Review: a Gemini search's `include` filter and an older `path` field
+    /// were dropped, so a search of `.env` files went through unchecked.
+    #[test]
+    fn gemini_search_filters_are_checked() {
+        let policy = Policy::builtin();
+        let scope = Scope::new(&Paths::new("/nonexistent/openpet".into()), "/w");
+        for input in [
+            json!({"pattern": "KEY", "include": "**/.env"}),
+            json!({"pattern": "KEY", "dir_path": "/w", "include": ".env*"}),
+            json!({"pattern": "KEY", "path": "/home/u/.ssh"}),
+        ] {
+            let raw = json!({
+                "session_id": "g1", "cwd": "/w", "hook_event_name": "BeforeTool",
+                "tool_name": "search_file_content", "tool_input": input,
+            });
+            let c = parse_call(&raw.to_string(), None).unwrap();
+            let v = policy.decide(&c.tool, &c.target, &scope);
+            assert_ne!(v.decision, Decision::Allow, "{input} => {}", v.rule);
+        }
+    }
+
     #[test]
     fn gemini_cli_calls() {
         let raw = |tool: &str, input: Value| {
