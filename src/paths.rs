@@ -74,6 +74,10 @@ pub fn claude_dir() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".claude"))
 }
 
+pub fn gemini_dir() -> PathBuf {
+    home_dir().join(".gemini")
+}
+
 pub fn codex_dir() -> PathBuf {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)

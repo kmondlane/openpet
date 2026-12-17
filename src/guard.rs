@@ -33,13 +33,19 @@ pub fn parse_call(raw: &str, forced: Option<Agent>) -> Result<Call, String> {
     if tool.is_empty() {
         return Err("hook input has no tool_name".into());
     }
-    // Codex sends turn_id; Claude Code doesn't.
+    // Codex sends turn_id; Gemini CLI names its event BeforeTool.
     let agent = forced.unwrap_or(if v.get("turn_id").is_some() {
         Agent::Codex
+    } else if s(&v, "hook_event_name") == "BeforeTool" {
+        Agent::Gemini
     } else {
         Agent::Claude
     });
     let input = v.get("tool_input").cloned().unwrap_or(Value::Null);
+    let (tool, input) = match agent {
+        Agent::Gemini => gemini_call(&tool, &input),
+        _ => (tool, input),
+    };
     Ok(Call {
         agent,
         session: s(&v, "session_id"),
@@ -47,6 +53,84 @@ pub fn parse_call(raw: &str, forced: Option<Agent>) -> Result<Call, String> {
         target: Target::of(&tool, &input),
         tool,
     })
+}
+
+/// Gemini CLI's tools as the policy knows them. Names and fields are from the
+/// Gemini CLI tools reference (docs/reference/tools.md). A tool not listed
+/// keeps its name and is read like any unknown tool.
+pub fn gemini_call(tool: &str, input: &Value) -> (String, Value) {
+    let get = |k: &str| input.get(k).cloned().unwrap_or(Value::Null);
+    let mut out = serde_json::Map::new();
+    let mut put = |k: &str, v: Value| {
+        if !v.is_null() {
+            out.insert(k.into(), v);
+        }
+    };
+    let name = match tool {
+        "run_shell_command" => {
+            put("command", get("command"));
+            put("description", get("description"));
+            put("workdir", get("dir_path"));
+            put("run_in_background", get("is_background"));
+            // Gemini CLI runs PowerShell on Windows; read it the strictest way
+            // there.
+            if cfg!(windows) { "shell" } else { "Bash" }
+        }
+        "read_file" => {
+            put("file_path", get("file_path"));
+            "Read"
+        }
+        "write_file" => {
+            put("file_path", get("file_path"));
+            put("content", get("content"));
+            "Write"
+        }
+        "replace" => {
+            put("file_path", get("file_path"));
+            put("old_string", get("old_string"));
+            put("new_string", get("new_string"));
+            "Edit"
+        }
+        "glob" | "grep_search" | "search_file_content" => {
+            put("pattern", get("pattern"));
+            // Older Gemini CLI versions call the folder `path`.
+            let dir = get("dir_path");
+            put("path", if dir.is_null() { get("path") } else { dir });
+            // A search's file filter is the `glob` the policy checks.
+            put("glob", get("include"));
+            if tool == "glob" { "Glob" } else { "Grep" }
+        }
+        "google_web_search" => {
+            put("query", get("query"));
+            "WebSearch"
+        }
+        _ => return (tool.to_string(), input.clone()),
+    };
+    // Any field openpet didn't map is still seen by the deny rules.
+    if let Value::Object(m) = input {
+        let known = [
+            "command",
+            "description",
+            "dir_path",
+            "is_background",
+            "file_path",
+            "content",
+            "old_string",
+            "new_string",
+            "pattern",
+            "query",
+            "start_line",
+            "end_line",
+            "instruction",
+            "allow_multiple",
+        ];
+        for (k, v) in m {
+            if !known.contains(&k.as_str()) {
+                out.insert(format!("gemini_{k}"), v.clone());
+            }
+        }
+    }
+    (name.to_string(), Value::Object(out))
 }
 
 pub fn load_policy(paths: &Paths) -> Result<Policy, String> {
@@ -144,8 +228,11 @@ pub fn hook_output(agent: Agent, e: &audit::Entry) -> Option<Value> {
     }
     match (agent, e.decision) {
         (_, Decision::Allow) => None,
-        // Codex hooks can't ask; its own approval flow handles the call.
-        (Agent::Codex, Decision::Ask) => None,
+        // Codex and Gemini CLI hooks can't ask; their own approval flow
+        // handles the call.
+        (Agent::Codex | Agent::Gemini, Decision::Ask) => None,
+        // Gemini CLI reads `decision` and gives `reason` to the model.
+        (Agent::Gemini, d) => Some(json!({ "decision": d.as_str(), "reason": reason })),
         (_, d) => Some(json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -320,6 +407,102 @@ mod tests {
         assert!(r.intact(), "{:?}", r.broken);
         assert_eq!((r.counts.deny, r.counts.watched), (2, 1));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #19: Gemini CLI's BeforeTool input, with the base fields its
+    /// hooks reference lists, is read as the policy's own tools.
+    /// Review: a Gemini search's `include` filter and an older `path` field
+    /// were dropped, so a search of `.env` files went through unchecked.
+    #[test]
+    fn gemini_search_filters_are_checked() {
+        let policy = Policy::builtin();
+        let scope = Scope::new(&Paths::new("/nonexistent/openpet".into()), "/w");
+        for input in [
+            json!({"pattern": "KEY", "include": "**/.env"}),
+            json!({"pattern": "KEY", "dir_path": "/w", "include": ".env*"}),
+            json!({"pattern": "KEY", "path": "/home/u/.ssh"}),
+        ] {
+            let raw = json!({
+                "session_id": "g1", "cwd": "/w", "hook_event_name": "BeforeTool",
+                "tool_name": "search_file_content", "tool_input": input,
+            });
+            let c = parse_call(&raw.to_string(), None).unwrap();
+            let v = policy.decide(&c.tool, &c.target, &scope);
+            assert_ne!(v.decision, Decision::Allow, "{input} => {}", v.rule);
+        }
+    }
+
+    #[test]
+    fn gemini_cli_calls() {
+        let raw = |tool: &str, input: Value| {
+            json!({
+                "session_id": "g1", "transcript_path": "/t", "cwd": "/w",
+                "hook_event_name": "BeforeTool", "timestamp": "2026-12-17T08:00:00Z",
+                "tool_name": tool, "tool_input": input,
+            })
+            .to_string()
+        };
+        let c = parse_call(
+            &raw(
+                "run_shell_command",
+                json!({"command": "git push", "description": "push", "dir_path": "sub"}),
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.agent, Agent::Gemini);
+        assert!(crate::call::is_shell(&c.tool));
+        assert_eq!(c.target.subject, "git push");
+        assert_eq!(
+            c.target.command.as_ref().unwrap().workdir.as_deref(),
+            Some("sub")
+        );
+        let w = parse_call(
+            &raw(
+                "write_file",
+                json!({"file_path": "/w/.gemini/settings.json", "content": "{}"}),
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (w.tool.as_str(), w.target.subject.as_str()),
+            ("Write", "/w/.gemini/settings.json")
+        );
+        let policy = Policy::builtin();
+        let v = policy.decide(
+            &w.tool,
+            &w.target,
+            &Scope::new(&Paths::new("/nonexistent/openpet".into()), "/w"),
+        );
+        assert_eq!(
+            (v.decision, v.rule.as_str()),
+            (Decision::Deny, "protect-hooks")
+        );
+        let e = |d: Decision| audit::Entry {
+            seq: 1,
+            ts: String::new(),
+            agent: "gemini".into(),
+            session: String::new(),
+            cwd: String::new(),
+            tool: "Bash".into(),
+            subject: String::new(),
+            cut: None,
+            decision: d,
+            enforced: true,
+            rule: "destroy".into(),
+            reason: "r".into(),
+            prev: String::new(),
+            mac: String::new(),
+        };
+        assert_eq!(
+            hook_output(Agent::Gemini, &e(Decision::Deny)).unwrap(),
+            json!({"decision": "deny", "reason": "openpet [destroy]: r"})
+        );
+        assert!(hook_output(Agent::Gemini, &e(Decision::Ask)).is_none());
+        // A tool openpet doesn't map keeps its name.
+        let m = parse_call(&raw("mcp_github_create_issue", json!({"title": "x"})), None).unwrap();
+        assert_eq!(m.tool, "mcp_github_create_issue");
     }
 
     /// Review: while watching, a call that could reach openpet's folder or the

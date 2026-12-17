@@ -57,6 +57,10 @@ pub fn scan(dir: &Path) -> Vec<Finding> {
     if let Some(v) = read_json(&p, &rel(&p), &mut out) {
         hooks(dir, &v, &rel(&p), &mut out);
     }
+    let p = dir.join(".gemini").join("settings.json");
+    if let Some(v) = read_json(&p, &rel(&p), &mut out) {
+        hooks(dir, &v, &rel(&p), &mut out);
+    }
     let auto = auto_mcp(dir);
     let p = dir.join(".mcp.json");
     if let Some(v) = read_json(&p, &rel(&p), &mut out) {
@@ -454,6 +458,7 @@ fn instruction_files(dir: &Path) -> Vec<PathBuf> {
         "CLAUDE.md",
         "CLAUDE.local.md",
         "AGENTS.md",
+        "GEMINI.md",
         ".claude/CLAUDE.md",
     ]
     .iter()

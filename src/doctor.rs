@@ -321,6 +321,8 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         ("Claude Code, all projects", Agent::Claude, Scope::User),
         ("Codex, this project", Agent::Codex, Scope::Project),
         ("Codex, all projects", Agent::Codex, Scope::User),
+        ("Gemini CLI, this project", Agent::Gemini, Scope::Project),
+        ("Gemini CLI, all projects", Agent::Gemini, Scope::User),
     ] {
         let p = install::settings_path(&opts(agent, scope));
         any |= check_settings(&mut out, label, &p, agent == Agent::Claude);
