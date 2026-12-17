@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 Security fixes from an adversarial review. **Run `openpet install` again to get
 the first two.** If you have your own `policy.toml`, compare it with
@@ -97,6 +97,42 @@ let these through.
 - The status line rereads only the end of a long log, and strips escape codes.
 - The pet warns when tool calls ran without the guard (`⚠ N unguarded`), and `openpet doctor` names the sessions. Before, a removed hook or one that couldn't start let calls through with nothing on screen. ([#13](https://github.com/kmondlane/openpet/issues/13))
 - The guard asks about deleting `settings.local.json.openpet-backup`, the backup that openpet 0.1 left next to your settings, instead of blocking it. Your settings files stay protected, and the `~/.openpet` folder stays off-limits.
+
+- More fixes from a second review:
+  - `git show HEAD:.env` and the like are covered by `secrets`, and editing
+    `.gitignore`, `.ignore` or `.rgignore` asks, since a `!.env` line there
+    lets search tools read secrets.
+  - Recursive deletes are denied whatever order the flags come in
+    (`rm ~/x -r -f`, `rm --force --recursive`).
+  - Codex calls are read as shell commands however the shell is spelled
+    (`/bin/bash -lc`, `env bash -c`, `zsh -o … -c`, `busybox sh -c`).
+  - The log and the key are private to you (mode 600 in a 700 folder), and
+    tokens, passwords and `Authorization` headers in commands are logged as
+    `[redacted]`.
+  - Running a script the agent wrote always asks, also for `.py`, `.js` and
+    files with no extension, and from the folder the command runs in.
+  - MCP `fields` rules see values nested in lists and objects, and field names
+    in any case.
+  - In watch-only mode, calls whose wildcards could reach openpet's or the
+    agents' hook files, and shell lines openpet can't fully read, are still
+    enforced.
+  - `scan` reads only regular files, doesn't follow folder links out of the
+    repo or round in circles, and prints the repo's text without control
+    characters. `scan`, `doctor` and `uninstall` count a hook as openpet's only
+    when the whole command is openpet's.
+  - Gemini searches are checked with their `include` filter and older `path`
+    field.
+  - The workflows pin their actions to exact commits, don't keep the token, and
+    build with `--locked`.
+
+Known open items, not fixed in 0.3.0:
+
+- `verify --export` on a file signed with another openpet's key checks only
+  that the entries link up, and still reports it with a ✓. Compare the head
+  with one you trust (`--expect`).
+- Cutting the log and putting back an older anchor isn't noticed by `verify`;
+  `verify --expect HEAD` and `openpet watch` still notice it.
+- Release builds come with SHA-256 checksums but aren't signed.
 
 ## 0.2.0
 
