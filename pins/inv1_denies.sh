@@ -27,7 +27,7 @@ expect deny Read "{\"file_path\":\"$real/key\"}"
 expect ask Bash '{"command":"cat ~/.openp?t/key"}'
 expect ask Bash '{"command":"ls\npython3 evil.py"}'
 expect ask Bash '{"command":"echo x > /home/me/.bashrc"}'
-expect ask Bash '{"command":"find . -delete"}'
+expect ask Bash '{"command":"find . -exec python3 evil.py {} +"}'
 expect ask Bash '{"command":"git diff --output=/home/me/.bashrc"}'
 expect ask Read '{"file_path":"/home/me/notes.txt"}'
 expect ask Grep '{"pattern":"KEY","path":"/home/me"}'
