@@ -122,7 +122,7 @@ patterns = [
   'base64\s+(-d|--decode)[^|]*\|\s*(sh|bash)',
   '\b(iex|invoke-expression)\b.*\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|net\.webclient)\b',
   # Downloaded text turned into code and run without iex.
-  '(\[scriptblock\]::create|\binvokescript)\b.*\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|net\.webclient)\b',
+  '(\[(system\.management\.automation\.)?scriptblock\]::create|\binvokescript|\bnewscriptblock)\b.*\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|net\.webclient)\b',
 ]
 reason = "Runs code straight from the internet."
 
@@ -141,9 +141,13 @@ patterns = [
   '\b(rd|rmdir)\s+/s\b', 'mkfs', ':\(\)\s*\{.*\};\s*:',
   # dd with a file to read or write, in any order.
   '\bdd\s+([^;&|\n]*\s)?(if|of)=',
-  # find that deletes what it finds; git clean that isn't a dry run (-n).
+  # find that deletes what it finds; git clean that isn't a dry run (-n),
+  # after any of git's own options, with --force cut short (git takes --f),
+  # through an inline alias, or with clean.requireForce turned off.
   '\bfind\b[^;&|\n]*\s-delete\b',
-  '\bgit(\s+-c\s+\S+|\s+--\S+)*\s+clean\b[^;&|\n]*\s(-[a-mo-z]*f[a-mo-z]*|--force)\b',
+  '''\bgit(\s+(-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env)\s+('[^']*'|"[^"]*"|\S+)|\s+-\S+)*\s+clean\b[^;&|\n]*\s(-[a-mo-z]*f[a-mo-z]*|--f(o(r(c(e)?)?)?)?)\b''',
+  '''\balias\.[^=\s]+=["']?clean\b[^;&|\n]*\s(-[a-mo-z]*f[a-mo-z]*|--f(o(r(c(e)?)?)?)?)\b''',
+  '''\bclean\.requireforce(\s*=\s*|\s+)["']?(false|no|off|0)\b.*\sclean\b''',
   'git\s+push\b.*(--force|\s-f\b)', 'git\s+reset\s+--hard\s+origin', 'chmod\s+-r\s+777\s+/',
 ]
 reason = "Deletes or overwrites work that can't be recovered."
