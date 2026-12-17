@@ -223,6 +223,25 @@ wipe data and asks on the ones that change it. Packs only add asks and denies, s
 turning one on never lets through anything the policy blocked. The files are in
 [`packs/`](packs).
 
+### MCP tools
+
+MCP calls reach the guard as `mcp__server__tool`. A rule can name them with
+`mcp` instead of `tools`:
+
+```toml
+[[rule]]
+id = "github-reads"
+decision = "allow"
+mcp = { server = "github", tools = ["get_*", "list_*", "search_*"] }
+reason = "Reads from GitHub."
+```
+
+Tools named for writing (`create_*`, `update_*`, `delete_*`, `send_*`,
+`merge_*` …) still ask, through the built-in `mcp-writes` rule; every other MCP
+tool asks until a rule like this lists it. `fields = { owner = "you" }` also
+needs an input field to match. `openpet replay` lists the MCP tools your agents
+really called, so you can see which ones to list.
+
 To start the log over, delete both `audit.jsonl` and `anchor` in `~/.openpet`.
 With only the log gone, `verify` reports it as deleted.
 
