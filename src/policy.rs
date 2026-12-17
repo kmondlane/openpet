@@ -612,6 +612,80 @@ fn build_rule(r: RawRule) -> Result<Rule, String> {
     })
 }
 
+/// A call as the rules see it, once it has been read.
+struct Seen<'a> {
+    tool: &'a str,
+    t: &'a Target,
+    scope: &'a Scope,
+    reading: Option<&'a shellparse::Reading>,
+    /// Every spelling of the call, for ask and deny patterns.
+    spellings: &'a [String],
+    /// The command line, when it is all the call is (for `except`).
+    line: Option<&'a str>,
+}
+
+impl Rule {
+    /// Whether the rule is about this tool at all.
+    fn is_for(&self, tool: &str, t: &Target) -> bool {
+        let strict = self.decision == Decision::Allow;
+        match &self.mcp {
+            // An allow never quietly lets through an MCP tool that runs
+            // commands.
+            Some(m) => m.covers(tool, t, strict) && !(strict && t.command.is_some()),
+            None => self.tools.iter().any(|name| match name.as_str() {
+                "*" => true,
+                // To ask and deny rules, any tool that takes a command is a
+                // shell. Only the agent's own shells can be allowed as one.
+                "@shell" => is_shell(tool) || (!strict && t.command.is_some()),
+                "@mcp" => tool.to_ascii_lowercase().starts_with("mcp__"),
+                name => name.eq_ignore_ascii_case(tool),
+            }),
+        }
+    }
+
+    /// Whether the call matches what the rule looks for. Allows match
+    /// strictly, ask and deny rules loosely (see the module's note).
+    fn matches(&self, c: &Seen) -> bool {
+        if self.mcp.is_some() && self.patterns.is_empty() {
+            true
+        } else if self.decision == Decision::Allow {
+            self.allows(c)
+        } else if self.content {
+            c.t.content.iter().any(|s| self.pattern_in(s))
+        } else {
+            c.spellings.iter().any(|s| self.pattern_in(s))
+                && !c
+                    .line
+                    .is_some_and(|l| self.except.iter().any(|e| e.is_match(l)))
+        }
+    }
+
+    fn pattern_in(&self, s: &str) -> bool {
+        self.patterns.iter().any(|p| p.is_match(s))
+    }
+
+    /// An allow: by pattern on the whole call, or by its command list.
+    fn allows(&self, c: &Seen) -> bool {
+        // A pattern allows a shell command only when every command on the
+        // line matches it, so `git status; ./evil.sh` isn't allowed by
+        // `^git `.
+        let by_pattern = match c.reading.filter(|_| is_shell(c.tool)) {
+            Some(rd) => {
+                rd.complete
+                    && !rd.dynamic
+                    && !rd.commands.is_empty()
+                    && rd.commands.iter().all(|cmd| self.pattern_in(cmd))
+            }
+            None => self.pattern_in(&c.t.subject),
+        };
+        by_pattern
+            || c.t
+                .command
+                .as_ref()
+                .is_some_and(|cmd| self.commands.iter().any(|a| c.scope.covers(a, cmd)))
+    }
+}
+
 impl Policy {
     pub fn parse(text: &str) -> Result<Policy, String> {
         let raw: RawPolicy = toml::from_str(text).map_err(|e| format!("policy: {e}"))?;
@@ -817,55 +891,18 @@ impl Policy {
             if seen.is_none() && best.is_some_and(|b| r.decision <= b.decision) {
                 continue;
             }
-            let strict = r.decision == Decision::Allow;
-            let for_tool = match &r.mcp {
-                // An allow never quietly lets through an MCP tool that runs
-                // commands.
-                Some(m) => m.covers(tool, t, strict) && !(strict && t.command.is_some()),
-                None => r.tools.iter().any(|name| match name.as_str() {
-                    "*" => true,
-                    // To ask and deny rules, any tool that takes a command is a
-                    // shell. Only the agent's own shells can be allowed as one.
-                    "@shell" => is_shell(tool) || (!strict && t.command.is_some()),
-                    "@mcp" => tool.to_ascii_lowercase().starts_with("mcp__"),
-                    name => name.eq_ignore_ascii_case(tool),
-                }),
-            };
-            if !for_tool {
+            if !r.is_for(tool, t) {
                 continue;
             }
-            let matches = if r.mcp.is_some() && r.patterns.is_empty() {
-                true
-            } else if strict {
-                // A pattern allows a shell command only when every command
-                // on the line matches it, so `git status; ./evil.sh` isn't
-                // allowed by `^git `.
-                let by_pattern = match reading.filter(|_| is_shell(tool)) {
-                    Some(rd) => {
-                        rd.complete
-                            && !rd.dynamic
-                            && !rd.commands.is_empty()
-                            && rd
-                                .commands
-                                .iter()
-                                .all(|c| r.patterns.iter().any(|p| p.is_match(c)))
-                    }
-                    None => r.patterns.iter().any(|p| p.is_match(&t.subject)),
-                };
-                by_pattern
-                    || t.command
-                        .as_ref()
-                        .is_some_and(|c| r.commands.iter().any(|a| scope.covers(a, c)))
-            } else if r.content {
-                t.content
-                    .iter()
-                    .any(|s| r.patterns.iter().any(|p| p.is_match(s)))
-            } else {
-                spellings
-                    .iter()
-                    .any(|s| r.patterns.iter().any(|p| p.is_match(s)))
-                    && !line.is_some_and(|l| r.except.iter().any(|e| e.is_match(l)))
+            let call = Seen {
+                tool,
+                t,
+                scope,
+                reading,
+                spellings: &spellings,
+                line,
             };
+            let matches = r.matches(&call);
             if matches && (!r.inside_cwd || scope.all_inside(t)) {
                 if let Some(seen) = seen.as_deref_mut() {
                     seen.push(i);
