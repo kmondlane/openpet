@@ -275,6 +275,35 @@ pub fn score(policy: &Policy, paths: &Paths, calls: &[Call]) -> Scored {
     s
 }
 
+/// What `openpet replay` says when it finds nothing: where it looked, what was
+/// there, and what to try next.
+pub fn nothing_found(claude: &Path, codex: &Path, days: u64) -> String {
+    let looked = |label: &str, dir: PathBuf| {
+        let state = if !dir.is_dir() {
+            "not found".to_string()
+        } else {
+            match jsonl_under(&dir, days).len() {
+                0 => format!("no sessions from the last {days} days"),
+                n => format!(
+                    "{n} session file{} with no tool calls",
+                    if n == 1 { "" } else { "s" }
+                ),
+            }
+        };
+        format!("  {label:<12} {}: {state}\n", dir.display())
+    };
+    let mut out = format!("No tool calls found from the last {days} days. Looked in:\n");
+    out.push_str(&looked("Claude Code", claude.join("projects")));
+    out.push_str(&looked("Codex", codex.join("sessions")));
+    out.push_str(
+        "\nGemini CLI sessions aren't read yet. Try `openpet replay --days 90` for a\n\
+longer window, set CLAUDE_CONFIG_DIR or CODEX_HOME if your agent keeps its logs\n\
+elsewhere, or give your own calls with `--calls FILE`, one JSON object a line:\n\
+\x20 {\"tool\": \"Bash\", \"input\": {\"command\": \"git status\"}, \"cwd\": \"/your/project\"}\n",
+    );
+    out
+}
+
 fn pct(n: usize, of: usize) -> String {
     if of == 0 {
         "-".into()
@@ -283,10 +312,18 @@ fn pct(n: usize, of: usize) -> String {
     }
 }
 
+/// The header over the tally lines; 72 columns, so it fits a narrow window.
+fn tally_header() -> String {
+    format!(
+        "  {:<12}{:>7}   {:>14}   {:>14}   {:>14}",
+        "", "calls", "allowed", "asked", "blocked"
+    )
+}
+
 fn tally_line(label: &str, t: Tally) -> String {
     let n = t.total();
     format!(
-        "  {label:<12} {n:>6}   allowed {:>6} ({:>6})   asked {:>6} ({:>6})   blocked {:>5} ({:>6})",
+        "  {label:<12}{n:>7}   {:>7} {:>6}   {:>7} {:>6}   {:>7} {:>6}",
         t.allow,
         pct(t.allow, n),
         t.ask,
@@ -308,11 +345,15 @@ pub fn report(calls: &[Call], name: &str, s: &Scored, examples: bool) -> String 
         .map(|(k, v)| format!("{k} {v}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     out.push_str(&format!(
-        "Replayed {} tool calls from {} sessions ({sources}) through {name}.\nNothing was run and nothing was written to the audit log.\n\n",
-        calls.len(),
-        sessions.len()
+        "Replayed {} from {} ({sources}) through {name}.\nNothing was run and nothing was written to the audit log.\n\n",
+        plural(calls.len(), "tool call", "tool calls"),
+        plural(sessions.len(), "session", "sessions")
     ));
+    out.push_str(&tally_header());
+    out.push('\n');
     out.push_str(&tally_line("all calls", s.all));
     out.push('\n');
     out.push_str(&tally_line("shell calls", s.shell));
@@ -349,6 +390,18 @@ pub fn report(calls: &[Call], name: &str, s: &Scored, examples: bool) -> String 
             out.push_str(&format!("  and {} more\n", tools.len() - MCP_SHOWN));
         }
     }
+    out.push_str("\nNext:\n");
+    if !examples {
+        out.push_str(
+            "  openpet replay --examples    one call for each rule (keep it to yourself)\n",
+        );
+    }
+    out.push_str(
+        "  openpet explain \"COMMAND\"    why a call is allowed, asked about or blocked\n",
+    );
+    out.push_str("  openpet replay --packs git   what a rule pack would add (`openpet packs`)\n");
+    out.push_str("  openpet install              turn the guard on for this project\n");
+    out.push_str("  openpet mode watch-only      log what it would do first, block nothing\n");
     out
 }
 
@@ -433,6 +486,61 @@ mod tests {
         assert_eq!((s.all.allow, s.all.ask, s.all.deny), (2, 1, 0));
         assert_eq!(s.shell.total(), 2);
         assert_eq!(s.by_rule["publish"].1, 1);
+    }
+
+    #[test]
+    fn report_fits_a_narrow_window_and_says_what_next() {
+        let calls = vec![Call {
+            source: "file",
+            session: "s".into(),
+            cwd: "/w".into(),
+            tool: "Bash".into(),
+            target: Target::of("Bash", &serde_json::json!({"command": "cargo test"})),
+        }];
+        let s = score(&Policy::builtin(), &Paths::new("/h".into()), &calls);
+        let text = report(&calls, "test", &s, false);
+        let wide: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("calls") && l.chars().count() > 80)
+            .collect();
+        assert!(wide.is_empty(), "{wide:?}");
+        assert!(text.contains("allowed"), "{text}");
+        assert!(text.contains("Next:"), "{text}");
+        assert!(text.contains("openpet replay --examples"), "{text}");
+        // Asked for examples already: don't suggest them again.
+        let text = report(&calls, "test", &s, true);
+        assert!(!text.contains("openpet replay --examples"), "{text}");
+    }
+
+    #[test]
+    fn nothing_found_says_where_it_looked() {
+        let root = tmp("empty");
+        let claude = root.join("claude");
+        fs::create_dir_all(claude.join("projects").join("p")).unwrap();
+        // An old session: outside the window.
+        let old = claude.join("projects").join("p").join("old.jsonl");
+        fs::write(&old, "{}\n").unwrap();
+        let long_ago = SystemTime::now() - Duration::from_secs(400 * 86_400);
+        File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        let text = nothing_found(&claude, &root.join("codex"), 30);
+        assert!(
+            text.contains("No tool calls found from the last 30 days"),
+            "{text}"
+        );
+        assert!(text.contains("no sessions from the last 30 days"), "{text}");
+        assert!(text.contains("Codex"), "{text}");
+        assert!(text.contains("not found"), "{text}");
+        assert!(text.contains("--days 90"), "{text}");
+        assert!(text.contains("--calls FILE"), "{text}");
+        // In the window but with no tool calls.
+        let text = nothing_found(&claude, &root.join("codex"), 3650);
+        assert!(text.contains("1 session file with no tool calls"), "{text}");
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
