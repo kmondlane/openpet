@@ -12,6 +12,7 @@ mod policy;
 mod realpath;
 mod replay;
 mod seen;
+mod shellparse;
 mod shellwords;
 mod tui;
 mod util;

@@ -94,7 +94,7 @@ id = "pipe-to-shell"
 decision = "deny"
 tools = ["@shell", "apply_patch"]
 patterns = [
-  '(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;]*\|\s*(sudo\s+)?(sh|bash|zsh|fish|python3?|node|iex|invoke-expression)\b',
+  '(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;]*\|\s*(&\s*)?(sudo\s+)?(sh|bash|zsh|dash|ksh|fish|python[23]?|node|deno|bun|perl|ruby|php|pwsh|powershell|iex|invoke-expression)\b',
   'base64\s+(-d|--decode)[^|]*\|\s*(sh|bash)',
   '\b(iex|invoke-expression)\b.*\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|net\.webclient)\b',
 ]

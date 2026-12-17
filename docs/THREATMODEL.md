@@ -96,15 +96,24 @@ every way the promise could break.
   the key. Moving it to a separate user, or sending the head somewhere the agent
   can't reach, would close this. A keychain that unlocks for everything you run
   would not.
-- **Deny is a text match; ask is the safety net.** Variables, wildcards or
-  `base64` can keep a dangerous command from matching a deny. It then gets *ask*,
-  so you see it, but nothing tells you it is dangerous. Read before you approve.
+- **Deny reads the shell, but not all of it.** Before the deny rules look,
+  openpet reads a command the way Bash or PowerShell would: quotes, escapes and
+  `$'\x..'` undone, variables set on the same line filled in, wrappers like
+  `env`, `sudo` and `xargs` taken off, and code handed to `bash -c`, heredocs,
+  `eval`, `python -c`, `node -e`, `pwsh -EncodedCommand`, `base64 -d | sh` or a
+  file downloaded and then run read as the command it is. It doesn't run
+  anything, so values it can't know (a variable from your environment, a
+  command's output it can't work out, a file's contents, a `case` or a function)
+  stay unread. A line with any of those is never allowed quietly; it gets *ask*,
+  and nothing tells you it is dangerous. Read before you approve.
 - **An allow is checked before the call runs.** A link swapped in between isn't
   noticed.
 - **The workspace is the folder the agent reports.** If it works in your home
   folder, everything in there counts as the workspace.
-- **Your own allow rules can reopen this.** A `pattern` in an allow rule is only
-  a regex on the command. Prefer `[[rule.command]]` and `inside_cwd`.
+- **Your own allow rules can reopen this.** A `pattern` in an allow rule must
+  match every command on the line, and a line it can't fully read isn't allowed,
+  but the pattern is still only a regex. Prefer `[[rule.command]]` and
+  `inside_cwd`.
 - **The heartbeat needs the status line and the react hook.** Both come from
   the same binary, so if it's deleted the pet vanishes rather than warns. Claude
   Code then blocks every call; run `openpet doctor`. Codex has neither, so Codex
