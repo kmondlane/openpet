@@ -4,7 +4,7 @@
 
 use crate::install::{self, Agent, Opts, Scope};
 use crate::paths::Paths;
-use crate::{audit, companion, guard, seen, util};
+use crate::{audit, companion, guard, packs, seen, util};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -229,6 +229,18 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
                 paths.policy().display()
             ),
         )),
+    }
+
+    // Rule packs. A bad list already shows as a policy failure above.
+    if let Ok(on) = packs::enabled(paths) {
+        out.push(line(
+            Level::Ok,
+            if on.is_empty() {
+                "rule packs: none on (see `openpet packs`)".to_string()
+            } else {
+                format!("rule packs on: {}", on.join(", "))
+            },
+        ));
     }
 
     // Log.

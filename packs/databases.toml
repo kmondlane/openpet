@@ -1,0 +1,29 @@
+# openpet rule pack: databases. Turn on with `openpet packs enable databases`.
+about = "Resets, drops and wipes in Prisma, Rails, Django, Supabase, SQL, Redis and MongoDB"
+
+[[rule]]
+id = "db-wipe"
+decision = "deny"
+tools = ["@shell", "@mcp"]
+patterns = [
+  '\bprisma\s+migrate\s+reset\b', '\bprisma\s+db\s+push\b.*--(force-reset|accept-data-loss)\b',
+  '\bsupabase\s+db\s+reset\b', '\b(rails|rake)\s+db:(drop|reset|purge|schema:load|structure:load)\b',
+  '\bmanage\.py\s+(flush|reset_db|sqlflush)\b', '\b(sequelize(-cli)?\s+db:drop|typeorm\s+schema:drop)\b',
+  '\b(npm|pnpm|yarn|bun)\s+(run\s+)?db:(reset|drop|wipe|nuke)\b',
+  '\bdrop\s+(table|database|schema|collection)\b', '\btruncate\s+table\b',
+  '\bdelete\s+from\s+[\w".`]+\s*($|;|"|\x27|\))', '\bdropdb\b', '\bmysqladmin\b.*\bdrop\b',
+  '\bredis-cli\b.*\bflush(all|db)\b', '\bdropDatabase\s*\(',
+]
+reason = "Wipes a database or its tables, which can't be undone."
+
+[[rule]]
+id = "db-change"
+decision = "ask"
+tools = ["@shell", "@mcp"]
+patterns = [
+  '\bprisma\s+(migrate\s+(dev|deploy|resolve)|db\s+(push|execute))\b', '\bdrizzle-kit\s+(push|migrate)\b',
+  '\b(rails|rake)\s+db:(migrate|rollback|seed)\b', '\bmanage\.py\s+migrate\b', '\balembic\s+(upgrade|downgrade)\b',
+  '\bknex\s+migrate:(latest|rollback|down)\b', '\bsequelize(-cli)?\s+db:migrate\b', '\bsupabase\s+db\s+push\b',
+  '\balter\s+table\b.*\bdrop\b', '\bupdate\s+[\w".`]+\s+set\b',
+]
+reason = "Changes a database's schema or data."

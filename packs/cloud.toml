@@ -1,0 +1,34 @@
+# openpet rule pack: cloud and deploy. Turn on with `openpet packs enable cloud`.
+about = "Deletes and production deploys on AWS, GCP, Azure, Kubernetes, Terraform, Vercel, Railway, Fly and Heroku"
+
+[[rule]]
+id = "cloud-delete"
+decision = "deny"
+tools = ["@shell", "@mcp"]
+patterns = [
+  '\baws\s+s3\s+rb\b', '\baws\s+s3\s+rm\b.*--recursive\b', '\baws\s+s3\s+sync\b.*--delete\b',
+  '\baws\s+[\w-]+\s+(delete|terminate|deregister|purge)-[\w-]+', '\baz\s+[\w\s-]*\bdelete\b',
+  '\bgcloud\s+[\w\s-]*\bdelete\b', '\bgsutil\s+(-m\s+)?(rm|rb)\b', '\bgcloud\s+storage\s+(rm|buckets\s+delete)\b',
+  '\bkubectl\s+delete\b', '\bhelm\s+(uninstall|delete)\b',
+  '\bterraform\s+destroy\b', '\bterraform\s+apply\b.*\s-destroy\b', '\bpulumi\s+destroy\b', '\bcdk\s+destroy\b',
+  '\bvercel\s+(remove|rm|project\s+(rm|remove)|domains\s+(rm|remove))\b',
+  '\brailway\s+(down|delete|volume\s+delete|environment\s+delete)\b',
+  '\bfly(ctl)?\s+(apps\s+destroy|destroy|volumes?\s+(destroy|delete))\b',
+  '\bheroku\s+(apps:destroy|pg:reset|addons:destroy)\b',
+]
+reason = "Deletes cloud resources or data, often with no undo."
+
+[[rule]]
+id = "cloud-change"
+decision = "ask"
+tools = ["@shell", "@mcp"]
+patterns = [
+  '\bterraform\s+apply\b', '\bpulumi\s+up\b', '\bcdk\s+deploy\b',
+  '\bkubectl\s+(apply|create|replace|patch|edit|scale|rollout|drain|cordon|set)\b', '\bhelm\s+(install|upgrade|rollback)\b',
+  '\bvercel\b.*\s--prod\b', '\bvercel\s+(promote|rollback|env\s+(rm|add))\b',
+  '\brailway\s+(up|redeploy|variables\s+--set)\b', '\bfly(ctl)?\s+(deploy|secrets\s+(set|unset)|scale)\b',
+  '\bgcloud\s+[\w\s-]*\b(deploy|create|update)\b',
+  '\baws\s+[\w-]+\s+(create|put|update|modify|run|start|stop|attach|detach)-[\w-]+', '\baws\s+cloudformation\s+deploy\b',
+  '\bheroku\s+(config:(set|unset)|ps:scale|releases:rollback)\b',
+]
+reason = "Changes what runs in the cloud or in production."

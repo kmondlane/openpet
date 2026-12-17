@@ -6,6 +6,7 @@ mod doctor;
 mod guard;
 mod install;
 mod lens;
+mod packs;
 mod paths;
 mod pet;
 mod policy;
@@ -56,7 +57,11 @@ USAGE
   openpet hooks [claude|codex]
                              Print the hook settings as JSON
   openpet policy             Print the built-in policy
-  openpet replay [--calls FILE] [--days N] [--policy FILE] [--examples]
+  openpet packs [list | show NAME | enable NAME | disable NAME]
+                             Opt-in rules for databases, git, cloud and
+                             containers, added after the policy's own
+  openpet replay [--calls FILE] [--days N] [--policy FILE] [--packs A,B]
+                 [--examples]
                              Score the policy on the tool calls your agents
                              made (Claude Code and Codex logs, last 30 days),
                              without running or logging anything
@@ -331,7 +336,7 @@ fn run_replay(paths: &Paths, rest: &[String]) -> i32 {
             c
         }
     };
-    let (policy, name) = match value(rest, "--policy") {
+    let (mut policy, mut name) = match value(rest, "--policy") {
         Some(f) => match std::fs::read_to_string(&f)
             .map_err(|e| format!("can't read {f}: {e}"))
             .and_then(|t| policy::Policy::parse(&t))
@@ -357,6 +362,25 @@ fn run_replay(paths: &Paths, rest: &[String]) -> i32 {
             }
         },
     };
+    if value(rest, "--policy").is_none()
+        && let Ok(on) = packs::enabled(paths)
+        && !on.is_empty()
+    {
+        name = format!("{name} with packs {}", on.join(", "));
+    }
+    // Try packs on your own history before turning them on.
+    if let Some(list) = value(rest, "--packs") {
+        let list: Vec<String> = list
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Err(e) = packs::add_to(&mut policy, &list) {
+            eprintln!("openpet: {e}");
+            return 2;
+        }
+        name = format!("{name}, trying packs {}", list.join(", "));
+    }
     if calls.is_empty() {
         println!("No tool calls found to replay.");
         return 0;
@@ -502,6 +526,7 @@ fn main() {
             print!("{}", policy::DEFAULT_POLICY);
             0
         }
+        "packs" => packs::run(&paths, &args.rest),
         "replay" => run_replay(&paths, &args.rest),
         other => {
             eprintln!("openpet: unknown command `{other}`. See `openpet --help`.");

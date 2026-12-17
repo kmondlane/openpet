@@ -1,0 +1,25 @@
+# openpet rule pack: containers. Turn on with `openpet packs enable containers`.
+about = "Pruning and volume removal in Docker and Podman, and containers that reach the host"
+
+[[rule]]
+id = "containers-wipe"
+decision = "deny"
+tools = ["@shell"]
+patterns = [
+  '\b(docker|podman)\s+system\s+prune\b', '\b(docker|podman)\s+volume\s+(rm|remove|prune)\b',
+  '\b(docker[- ]compose|podman[- ]compose)\b.*\sdown\b.*\s(-v|--volumes)\b',
+  '\b(docker|podman)\s+(run|create)\b.*\s-v\s+/:/',
+]
+reason = "Deletes container data or hands a container the whole disk."
+
+[[rule]]
+id = "containers-change"
+decision = "ask"
+tools = ["@shell"]
+patterns = [
+  '\b(docker|podman)\s+(image|container|network|builder|buildx)\s+prune\b',
+  '\b(docker|podman)\s+(rm|rmi|container\s+rm|image\s+rm)\s+(.*\s)?(-f|--force)\b',
+  '\b(docker|podman)\s+(run|create)\b.*\s--(privileged|pid[= ]host|network[= ]host|net[= ]host)\b',
+  '/var/run/docker\.sock', '\b(kind|minikube|k3d)\s+(delete|cluster\s+delete)\b',
+]
+reason = "Removes containers or images, or gives a container power over the host."
