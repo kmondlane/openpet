@@ -43,6 +43,13 @@ let these through.
   `pack/rule`, and an unknown pack name blocks every call until fixed. The
   agent can't run `openpet packs disable`. `openpet replay --packs a,b` scores
   packs on your own history before you turn them on.
+- Rules can name MCP tools by server and tool (issue #18):
+  `mcp = { server = "github", tools = ["get_*", "list_*"] }`, with optional
+  `fields` that input fields must match. New rule `mcp-writes` asks before MCP
+  tools named for changing something (`create_*`, `update_*`, `delete_*`,
+  `send_*`, `merge_*` and so on), even when an allow lists their server. Other
+  MCP tools ask until an allow lists them. `openpet replay` counts MCP calls and
+  lists the MCP tools your agents used, with how each would be decided.
 - New rule `runs-later`: writing git hooks, editor tasks, CI files, `.mcp.json`
   or `CLAUDE.md` asks.
 - `verify` notices a log that was deleted, cut short or can't be read. Commands

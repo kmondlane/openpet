@@ -30,7 +30,10 @@ struct RawPolicy {
 struct RawRule {
     id: String,
     decision: Decision,
+    #[serde(default)]
     tools: Vec<String>,
+    /// MCP tools by server and tool name, instead of `tools`.
+    mcp: Option<RawMcp>,
     #[serde(default)]
     patterns: Vec<String>,
     #[serde(default)]
@@ -43,6 +46,65 @@ struct RawRule {
     /// Match the text a file tool writes instead of the call itself.
     #[serde(default)]
     content: bool,
+}
+
+/// `mcp = { server = "github", tools = ["create_*"], fields = { owner = "me" } }`
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMcp {
+    server: String,
+    #[serde(default)]
+    tools: Vec<String>,
+    #[serde(default)]
+    fields: std::collections::BTreeMap<String, String>,
+}
+
+/// Which MCP calls a rule is about. Names are wildcards (`*`, `?`, and `_`
+/// also matches `-`) and field
+/// values are regexes that have to match the whole value.
+struct Mcp {
+    server: Regex,
+    tools: Vec<Regex>,
+    fields: Vec<(String, Regex)>,
+}
+
+impl Mcp {
+    fn covers(&self, tool: &str, t: &Target) -> bool {
+        let Some((server, name)) = mcp_parts(tool) else {
+            return false;
+        };
+        self.server.is_match(server)
+            && (self.tools.is_empty() || self.tools.iter().any(|g| g.is_match(name)))
+            && self
+                .fields
+                .iter()
+                .all(|(k, re)| t.fields.iter().any(|(fk, fv)| fk == k && re.is_match(fv)))
+    }
+}
+
+/// `mcp__github__create_issue` is server `github`, tool `create_issue`.
+pub fn mcp_parts(tool: &str) -> Option<(&str, &str)> {
+    let rest = tool
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("mcp__"))
+        .map(|_| &tool[5..])?;
+    let (server, name) = rest.split_once("__")?;
+    (!server.is_empty() && !name.is_empty()).then_some((server, name))
+}
+
+fn wildcard(g: &str) -> Result<Regex, regex::Error> {
+    let mut re = String::from(r"\A");
+    for c in g.chars() {
+        match c {
+            '*' => re.push_str(".*"),
+            '?' => re.push('.'),
+            // Servers name tools both ways: `update_page`, `update-page`.
+            '_' | '-' => re.push_str("[_-]"),
+            c => re.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    re.push_str(r"\z");
+    RegexBuilder::new(&re).case_insensitive(true).build()
 }
 
 /// A rule pack: a summary and rules that can only ask or deny.
@@ -91,6 +153,7 @@ pub struct Rule {
     pub reason: String,
     inside_cwd: bool,
     content: bool,
+    mcp: Option<Mcp>,
 }
 
 pub struct Policy {
@@ -343,7 +406,13 @@ fn only_reads(tool: &str) -> bool {
 }
 
 fn build_rule(r: RawRule) -> Result<Rule, String> {
-    if r.patterns.is_empty() && r.command.is_empty() {
+    if r.tools.is_empty() == r.mcp.is_none() {
+        return Err(format!(
+            "policy rule {}: give either `tools` or `mcp`, not both or neither",
+            r.id
+        ));
+    }
+    if r.patterns.is_empty() && r.command.is_empty() && r.mcp.is_none() {
         return Err(format!("policy rule {}: no patterns or commands", r.id));
     }
     // A command list only matches what it fully understands, so a deny
@@ -384,6 +453,31 @@ fn build_rule(r: RawRule) -> Result<Rule, String> {
         .iter()
         .map(|p| regex(&format!(r"\A(?:{p})\z")))
         .collect::<Result<Vec<_>, _>>()?;
+    let mcp = match &r.mcp {
+        None => None,
+        Some(m) => {
+            if !r.command.is_empty() || r.content {
+                return Err(format!(
+                    "policy rule {}: an `mcp` rule can't list commands or check content",
+                    r.id
+                ));
+            }
+            let bad = |e: regex::Error| format!("policy rule {}: {e}", r.id);
+            Some(Mcp {
+                server: wildcard(&m.server).map_err(bad)?,
+                tools: m
+                    .tools
+                    .iter()
+                    .map(|g| wildcard(g).map_err(bad))
+                    .collect::<Result<_, _>>()?,
+                fields: m
+                    .fields
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), regex(&format!(r"\A(?:{v})\z"))?)))
+                    .collect::<Result<_, String>>()?,
+            })
+        }
+    };
     Ok(Rule {
         id: r.id,
         decision: r.decision,
@@ -394,6 +488,7 @@ fn build_rule(r: RawRule) -> Result<Rule, String> {
         reason: r.reason,
         inside_cwd: r.inside_cwd,
         content: r.content,
+        mcp,
     })
 }
 
@@ -568,18 +663,25 @@ impl Policy {
                 continue;
             }
             let strict = r.decision == Decision::Allow;
-            let for_tool = r.tools.iter().any(|name| match name.as_str() {
-                "*" => true,
-                // To ask and deny rules, any tool that takes a command is a
-                // shell. Only the agent's own shells can be allowed as one.
-                "@shell" => is_shell(tool) || (!strict && t.command.is_some()),
-                "@mcp" => tool.to_ascii_lowercase().starts_with("mcp__"),
-                name => name.eq_ignore_ascii_case(tool),
-            });
+            let for_tool = match &r.mcp {
+                // An allow never quietly lets through an MCP tool that runs
+                // commands.
+                Some(m) => m.covers(tool, t) && !(strict && t.command.is_some()),
+                None => r.tools.iter().any(|name| match name.as_str() {
+                    "*" => true,
+                    // To ask and deny rules, any tool that takes a command is a
+                    // shell. Only the agent's own shells can be allowed as one.
+                    "@shell" => is_shell(tool) || (!strict && t.command.is_some()),
+                    "@mcp" => tool.to_ascii_lowercase().starts_with("mcp__"),
+                    name => name.eq_ignore_ascii_case(tool),
+                }),
+            };
             if !for_tool {
                 continue;
             }
-            let matches = if strict {
+            let matches = if r.mcp.is_some() && r.patterns.is_empty() {
+                true
+            } else if strict {
                 // A pattern allows a shell command only when every command
                 // on the line matches it, so `git status; ./evil.sh` isn't
                 // allowed by `^git `.
@@ -651,6 +753,186 @@ mod tests {
             _ => "file_path",
         };
         ruling(tool, json!({ key: subject }), CWD, "/home/kris/.openpet")
+    }
+
+    fn with_rules(extra: &str, tool: &str, input: Value) -> (Decision, String) {
+        let p = Policy::parse(&format!("{DEFAULT_POLICY}\n{extra}")).unwrap();
+        let scope = Scope::new(&Paths::new("/home/kris/.openpet".into()), CWD);
+        let v = p.decide(tool, &Target::of(tool, &input), &scope);
+        (v.decision, v.rule)
+    }
+
+    #[test]
+    fn mcp_names_split_into_server_and_tool() {
+        assert_eq!(
+            mcp_parts("mcp__github__create_issue"),
+            Some(("github", "create_issue"))
+        );
+        assert_eq!(mcp_parts("MCP__a__b__c"), Some(("a", "b__c")));
+        for bad in [
+            "mcp__github",
+            "mcp____x",
+            "mcp__x__",
+            "Bash",
+            "mcp_x__y",
+            "m",
+        ] {
+            assert_eq!(mcp_parts(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn mcp_tools_that_write_ask_and_reads_ask_until_listed() {
+        let none = json!({});
+        for t in [
+            "mcp__github__create_issue",
+            "mcp__github__merge_pull_request",
+            "mcp__github__add_issue_comment",
+            "mcp__slack__slack_post_message",
+            "mcp__linear__updateIssue",
+            "mcp__stripe__create_refund",
+            "mcp__notion__notion-update-page",
+            "mcp__vercel__deploy_to_vercel",
+        ] {
+            assert_eq!(
+                ruling(t, none.clone(), CWD, "/h"),
+                (Decision::Ask, "mcp-writes".into()),
+                "{t}"
+            );
+        }
+        for t in [
+            "mcp__github__get_issue",
+            "mcp__slack__slack_list_channels",
+            "mcp__context7__resolve-library-id",
+        ] {
+            assert_eq!(
+                ruling(t, none.clone(), CWD, "/h"),
+                (Decision::Ask, "default".into()),
+                "{t}"
+            );
+        }
+        // Listing a server allows its reads, never its writes.
+        let reads = "[[rule]]\nid = \"gh\"\ndecision = \"allow\"\nmcp = { server = \"github\" }\nreason = \"r\"\n";
+        assert_eq!(
+            with_rules(reads, "mcp__github__get_issue", json!({"issue_number": 3})),
+            (Decision::Allow, "gh".into())
+        );
+        assert_eq!(
+            with_rules(reads, "mcp__GitHub__list_commits", json!({})).0,
+            Decision::Allow
+        );
+        assert_eq!(
+            with_rules(reads, "mcp__github__create_issue", json!({})),
+            (Decision::Ask, "mcp-writes".into())
+        );
+        assert_eq!(
+            with_rules(reads, "mcp__gitlab__get_issue", json!({})).0,
+            Decision::Ask
+        );
+        // Tool names take wildcards.
+        let some = "[[rule]]\nid = \"gh\"\ndecision = \"allow\"\nmcp = { server = \"git*\", tools = [\"get_*\", \"list_?ommits\"] }\nreason = \"r\"\n";
+        assert_eq!(
+            with_rules(some, "mcp__gitlab__get_file", json!({})).0,
+            Decision::Allow
+        );
+        assert_eq!(
+            with_rules(some, "mcp__github__list_commits", json!({})).0,
+            Decision::Allow
+        );
+        assert_eq!(
+            with_rules(some, "mcp__github__search_code", json!({})).0,
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn mcp_rules_check_input_fields_and_strings() {
+        // A field has to match its whole value.
+        let prod = "[[rule]]\nid = \"no-prod\"\ndecision = \"deny\"\nmcp = { server = \"postgres\", fields = { database = \"prod.*\" } }\nreason = \"r\"\n";
+        assert_eq!(
+            with_rules(
+                prod,
+                "mcp__postgres__query",
+                json!({"database": "prod-eu", "sql": "select 1"})
+            )
+            .0,
+            Decision::Deny
+        );
+        assert_ne!(
+            with_rules(
+                prod,
+                "mcp__postgres__query",
+                json!({"database": "staging", "sql": "select 1"})
+            )
+            .0,
+            Decision::Deny
+        );
+        assert_ne!(
+            with_rules(
+                prod,
+                "mcp__postgres__query",
+                json!({"database": "not-prod", "sql": "x"})
+            )
+            .0,
+            Decision::Deny
+        );
+        assert_ne!(
+            with_rules(prod, "mcp__postgres__query", json!({"sql": "x"})).0,
+            Decision::Deny
+        );
+        // Patterns see every string in the call.
+        let drop = "[[rule]]\nid = \"no-drop\"\ndecision = \"deny\"\nmcp = { server = \"*\" }\npatterns = ['\\bdrop\\s+table\\b']\nreason = \"r\"\n";
+        assert_eq!(
+            with_rules(
+                drop,
+                "mcp__postgres__query",
+                json!({"sql": "DROP TABLE users"})
+            ),
+            (Decision::Deny, "no-drop".into())
+        );
+        assert_ne!(
+            with_rules(drop, "mcp__postgres__query", json!({"sql": "select 1"})).0,
+            Decision::Deny
+        );
+        // An allowed server can't reach protected files or run commands quietly.
+        let fs_all = "[[rule]]\nid = \"fs\"\ndecision = \"allow\"\nmcp = { server = \"*\" }\nreason = \"r\"\n";
+        assert_eq!(
+            with_rules(
+                fs_all,
+                "mcp__fs__read_file",
+                json!({"path": "/home/kris/.ssh/id_rsa"})
+            )
+            .0,
+            Decision::Deny
+        );
+        assert_ne!(
+            with_rules(fs_all, "mcp__terminal__run", json!({"command": "ls"})).0,
+            Decision::Allow
+        );
+        assert_eq!(
+            with_rules(
+                fs_all,
+                "mcp__fs__read_file",
+                json!({"path": "/home/kris/proj/a.txt"})
+            )
+            .0,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn mcp_rules_are_checked_when_read() {
+        for bad in [
+            "[[rule]]\nid = \"x\"\ndecision = \"ask\"\nreason = \"r\"\npatterns = ['a']\n",
+            "[[rule]]\nid = \"x\"\ndecision = \"ask\"\ntools = [\"*\"]\nmcp = { server = \"a\" }\nreason = \"r\"\n",
+            "[[rule]]\nid = \"x\"\ndecision = \"ask\"\nmcp = { server = \"a\", fields = { f = \"(\" } }\nreason = \"r\"\n",
+            "[[rule]]\nid = \"x\"\ndecision = \"ask\"\nmcp = { server = \"a\", tool = [\"b\"] }\nreason = \"r\"\n",
+        ] {
+            assert!(
+                Policy::parse(&format!("default = \"ask\"\n{bad}")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// A backup left by openpet 0.1 sits next to the settings file. It may be

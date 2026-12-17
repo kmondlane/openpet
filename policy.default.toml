@@ -42,6 +42,15 @@
 # leaves alone. One has to match the whole command line, so nothing can be added
 # to it, and it only counts for the agent's own shell. Other rules still apply.
 #
+# `mcp` picks MCP tools (`mcp__server__tool`) by server and tool, in place of
+# `tools`: `mcp = { server = "github", tools = ["get_*", "list_*"] }`. Names
+# take `*` and `?`; leave `tools` out for every tool on the server. `fields`
+# also needs input fields to match whole regexes:
+# `mcp = { server = "github", tools = ["create_issue"], fields = { owner = "kmondlane" } }`.
+# Without `patterns`, the rule covers every such call. Deny and ask rules
+# still check every string an MCP call carries, and an allow never covers an
+# MCP tool that takes a command.
+#
 # openpet's own folder and the agent's hook settings are always off-limits,
 # whatever this file says.
 
@@ -181,7 +190,32 @@ patterns = [
 ]
 reason = "Writes what looks like a key or token into a file."
 
+[[rule]]
+id = "mcp-writes"
+decision = "ask"
+# MCP tools named for changing something. They ask even if an allow below
+# lists their server; to let one through, take it off this list. Every other
+# MCP tool asks too (the default) until an allow lists it.
+mcp = { server = "*", tools = [
+  "create*", "*_create*", "update*", "*_update*", "delete*", "*_delete*",
+  "remove*", "*_remove*", "add_*", "*_add_*", "set_*", "*_set_*", "write*", "*_write*",
+  "edit*", "*_edit*", "push*", "*_push*", "merge*", "*_merge*", "send*", "*_send*",
+  "post_*", "*_post_*", "put_*", "patch_*", "move*", "*_move*", "rename*", "close*",
+  "*_close*", "archive*", "publish*", "deploy*", "upload*", "insert*", "execute*",
+  "run_*", "*_run_*", "apply*", "approve*", "assign*", "cancel*", "invite*", "share*",
+  "transfer*", "pay*", "book*", "submit*", "reply*", "forward*", "trash*", "comment*",
+  "*_comment*", "schedule*", "revoke*", "grant*", "reset*", "fork*", "upsert*",
+] }
+reason = "An MCP tool that changes something outside your machine."
+
 # ---------- allow: fine without asking ----------
+
+# MCP tools that only read are allowed once you list them, for example:
+# [[rule]]
+# id = "mcp-github-reads"
+# decision = "allow"
+# mcp = { server = "github", tools = ["get_*", "list_*", "search_*"] }
+# reason = "Reads from GitHub."
 
 [[rule]]
 id = "read-only"

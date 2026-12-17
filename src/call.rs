@@ -70,6 +70,8 @@ pub struct Target {
     /// What a file tool writes into the file. Only rules marked `content` look
     /// at it, so a README that shows `curl … | sh` isn't treated as running it.
     pub content: Vec<String>,
+    /// The call's top-level input fields as text, for rules that name a field.
+    pub fields: Vec<(String, String)>,
 }
 
 /// The agents' own shell tools. Other tools that take a command (Monitor, an
@@ -249,6 +251,7 @@ impl Target {
                         paths_known: true,
                         command: None,
                         content,
+                        fields: Vec::new(),
                     };
                 }
             }
@@ -277,6 +280,7 @@ impl Target {
                     paths_known,
                     command: None,
                     content: Vec::new(),
+                    fields: Vec::new(),
                 };
             }
             "webfetch" | "websearch" => {
@@ -301,6 +305,7 @@ impl Target {
                         texts,
                         command: None,
                         content,
+                        fields: Vec::new(),
                     };
                 }
             }
@@ -327,6 +332,17 @@ impl Target {
             }
             other => all_strings(other, &mut texts),
         }
+        let fields = match input {
+            Value::Object(m) => m
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    Value::String(s) => Some((k.clone(), s.clone())),
+                    Value::Number(_) | Value::Bool(_) => Some((k.clone(), v.to_string())),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let value = COMMAND_KEYS
             .iter()
             .find_map(|k| input.get(k).filter(|v| v.is_string() || v.is_array()));
@@ -341,6 +357,7 @@ impl Target {
             paths_known: false,
             command: value.map(|v| command_of(tool, input, v)),
             content: Vec::new(),
+            fields,
         }
     }
 }

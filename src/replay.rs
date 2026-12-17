@@ -231,6 +231,9 @@ impl Tally {
 pub struct Scored {
     pub all: Tally,
     pub shell: Tally,
+    pub mcp: Tally,
+    /// `server/tool` -> how its calls went
+    pub by_mcp: BTreeMap<String, Tally>,
     /// rule id -> (decision, count, first subject)
     pub by_rule: BTreeMap<String, (Decision, usize, String)>,
 }
@@ -239,6 +242,8 @@ pub fn score(policy: &Policy, paths: &Paths, calls: &[Call]) -> Scored {
     let mut s = Scored {
         all: Tally::default(),
         shell: Tally::default(),
+        mcp: Tally::default(),
+        by_mcp: BTreeMap::new(),
         by_rule: BTreeMap::new(),
     };
     // Scripts each session wrote so far, as the guard would remember them.
@@ -254,6 +259,13 @@ pub fn score(policy: &Policy, paths: &Paths, calls: &[Call]) -> Scored {
         s.all.add(v.decision);
         if is_shell(&c.tool) {
             s.shell.add(v.decision);
+        }
+        if let Some((server, tool)) = crate::policy::mcp_parts(&c.tool) {
+            s.mcp.add(v.decision);
+            s.by_mcp
+                .entry(format!("{server}/{tool}"))
+                .or_default()
+                .add(v.decision);
         }
         s.by_rule
             .entry(v.rule)
@@ -304,6 +316,10 @@ pub fn report(calls: &[Call], name: &str, s: &Scored, examples: bool) -> String 
     out.push_str(&tally_line("all calls", s.all));
     out.push('\n');
     out.push_str(&tally_line("shell calls", s.shell));
+    if s.mcp.total() > 0 {
+        out.push('\n');
+        out.push_str(&tally_line("MCP calls", s.mcp));
+    }
     out.push_str("\n\nWhich rules decided, most used first:\n");
     let mut rules: Vec<_> = s.by_rule.iter().collect();
     rules.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(b.0)));
@@ -314,8 +330,29 @@ pub fn report(calls: &[Call], name: &str, s: &Scored, examples: bool) -> String 
         }
         out.push('\n');
     }
+    if !s.by_mcp.is_empty() {
+        out.push_str(
+            "\nMCP tools, most used first (an `mcp` rule in your policy can allow the reads):\n",
+        );
+        let mut tools: Vec<_> = s.by_mcp.iter().collect();
+        tools.sort_by(|a, b| b.1.total().cmp(&a.1.total()).then(a.0.cmp(b.0)));
+        for (name, t) in tools.iter().take(MCP_SHOWN) {
+            out.push_str(&format!(
+                "  {:>6}  {name}   allowed {}, asked {}, blocked {}\n",
+                t.total(),
+                t.allow,
+                t.ask,
+                t.deny
+            ));
+        }
+        if tools.len() > MCP_SHOWN {
+            out.push_str(&format!("  and {} more\n", tools.len() - MCP_SHOWN));
+        }
+    }
     out
 }
+
+const MCP_SHOWN: usize = 25;
 
 #[cfg(test)]
 mod tests {
@@ -396,5 +433,43 @@ mod tests {
         assert_eq!((s.all.allow, s.all.ask, s.all.deny), (2, 1, 0));
         assert_eq!(s.shell.total(), 2);
         assert_eq!(s.by_rule["publish"].1, 1);
+    }
+
+    #[test]
+    fn scores_mcp_calls_from_history() {
+        let root = tmp("mcp");
+        let dir = root.join("projects").join("p");
+        fs::create_dir_all(&dir).unwrap();
+        let line = |id: &str, name: &str| {
+            format!(
+                r#"{{"type":"assistant","sessionId":"s1","cwd":"/w","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"{name}","input":{{"owner":"o","repo":"r"}}}}]}}}}"#
+            )
+        };
+        fs::write(
+            dir.join("a.jsonl"),
+            [
+                line("1", "mcp__github__get_issue"),
+                line("2", "mcp__github__get_issue"),
+                line("3", "mcp__github__create_issue"),
+                line("4", "Bash"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let calls = read_claude(&root, 3650);
+        assert_eq!(calls.len(), 4);
+        let reads = "[[rule]]\nid = \"gh\"\ndecision = \"allow\"\nmcp = { server = \"github\" }\nreason = \"r\"\n";
+        let p = Policy::parse(&format!("{}\n{reads}", crate::policy::DEFAULT_POLICY)).unwrap();
+        let s = score(&p, &Paths::new("/h".into()), &calls);
+        assert_eq!((s.mcp.allow, s.mcp.ask, s.mcp.deny), (2, 1, 0));
+        assert_eq!(s.by_mcp["github/get_issue"].allow, 2);
+        assert_eq!(s.by_rule["mcp-writes"].1, 1);
+        let text = report(&calls, "test", &s, false);
+        assert!(text.contains("MCP calls"), "{text}");
+        assert!(
+            text.contains("github/get_issue   allowed 2, asked 0, blocked 0"),
+            "{text}"
+        );
+        fs::remove_dir_all(root).ok();
     }
 }
