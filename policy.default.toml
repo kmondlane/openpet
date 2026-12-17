@@ -83,7 +83,7 @@ reason = "Only you can add or remove openpet's hooks, turn off its rule packs, a
 id = "protect-hooks"
 decision = "deny"
 tools = ["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch", "@shell", "@mcp"]
-patterns = ['\.claude[\\/]settings(\.local)?\.json', '\.codex[\\/](hooks\.json|config\.toml)', 'disableAllHooks']
+patterns = ['\.claude[\\/]settings(\.local)?\.json', '\.codex[\\/](hooks\.json|config\.toml)', '(\.gemini|gemini-cli)[\\/]settings\.json', 'disableAllHooks']
 # Deleting the backup that openpet 0.1 left beside the settings file, and only that.
 except = [
   '''(?:rm|unlink|del|Remove-Item)(?: -f| -Force)? (?:[\w:/\\.~][\w:/\\.~-]*)?\.claude[\\/]settings\.local\.json\.openpet-backup''',

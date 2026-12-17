@@ -132,6 +132,11 @@ every way the promise could break.
   the same binary, so if it's deleted the pet vanishes rather than warns. Claude
   Code then blocks every call; run `openpet doctor`. Codex has neither, so Codex
   sessions get no heartbeat.
+- **Gemini CLI can't ask either**, and lets a call through when a hook exits
+  with any code but 2. openpet exits 2 whenever it can't decide, but Gemini's
+  docs don't say what happens when a hook times out. Gemini MCP tools arrive as
+  `mcp_server_tool`, which can't be split reliably, so `mcp` rules don't match
+  them; they get the default ask, which falls to Gemini's own confirmation.
 - **Codex can't ask**, and has no option to block when a hook fails. openpet's
   "ask" leaves the call to Codex's own approvals.
 - **A shared `--project` install finds its folder through `HOME`**, which a

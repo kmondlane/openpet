@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 pub enum Agent {
     Claude,
     Codex,
+    Gemini,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,7 @@ pub fn parse(rest: &[String], exe: String, home: PathBuf) -> Result<Opts, String
         match a.as_str() {
             "claude" => agent = Agent::Claude,
             "codex" => agent = Agent::Codex,
+            "gemini" => agent = Agent::Gemini,
             "--local" => scope = Some(Scope::Local),
             "--project" => scope = Some(Scope::Project),
             "--user" | "--global" => scope = Some(Scope::User),
@@ -65,9 +67,12 @@ pub fn parse(rest: &[String], exe: String, home: PathBuf) -> Result<Opts, String
     }
     let scope = match (agent, scope) {
         (Agent::Claude, None) => Scope::Local,
-        (Agent::Codex, None) => Scope::User,
+        (Agent::Codex | Agent::Gemini, None) => Scope::User,
         (Agent::Codex, Some(Scope::Local)) => {
             return Err("Codex has no local settings file; use --project or --user".into());
+        }
+        (Agent::Gemini, Some(Scope::Local)) => {
+            return Err("Gemini CLI has no local settings file; use --project or --user".into());
         }
         (_, Some(s)) => s,
     };
@@ -93,6 +98,8 @@ pub fn settings_path(o: &Opts) -> PathBuf {
         (Agent::Claude, Scope::User) => paths::claude_dir().join("settings.json"),
         (Agent::Codex, Scope::User) => paths::codex_dir().join("hooks.json"),
         (Agent::Codex, _) => o.dir.join(".codex").join("hooks.json"),
+        (Agent::Gemini, Scope::User) => paths::gemini_dir().join("settings.json"),
+        (Agent::Gemini, _) => o.dir.join(".gemini").join("settings.json"),
     }
 }
 
@@ -133,6 +140,15 @@ pub fn wanted(agent: Agent, exe: &str, home: Option<&Path>) -> Value {
             "hooks": {
                 "PreToolUse": [
                     { "matcher": ".*", "hooks": [ { "type": "command", "command": quoted(exe, "guard --agent codex", home), "timeout": 10, "statusMessage": "openpet is checking" } ] }
+                ]
+            }
+        }),
+        // Gemini CLI: matcher "*" is every tool, timeout is in milliseconds
+        // (docs/hooks/reference.md).
+        Agent::Gemini => json!({
+            "hooks": {
+                "BeforeTool": [
+                    { "matcher": "*", "hooks": [ { "name": "openpet", "type": "command", "command": quoted(exe, "guard --agent gemini", home), "timeout": 10000 } ] }
                 ]
             }
         }),
@@ -405,6 +421,11 @@ pub fn run(cmd: &str, rest: &[String], exe: String, home: PathBuf) -> i32 {
             if cmd == "install" && o.agent == Agent::Codex {
                 println!("Run /hooks in Codex to trust the new hook.");
             }
+            if cmd == "install" && o.agent == Agent::Gemini {
+                println!(
+                    "Restart Gemini CLI; /hooks lists the new hook. Gemini CLI can't ask, so openpet's asks fall back to Gemini's own approvals."
+                );
+            }
             0
         }
         Err(e) => {
@@ -575,6 +596,37 @@ mod tests {
         assert!(v.get("statusLine").is_none());
         apply(&in_dir(plan_uninstall(&o).unwrap(), &d)).unwrap();
         assert_eq!(read(&d.join(".codex/hooks.json")), json!({}));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Issue #19: Gemini CLI's hook goes beside the user's other settings.
+    #[test]
+    fn gemini_project_hooks() {
+        let d = tmpdir("gemini");
+        fs::create_dir_all(d.join(".gemini")).unwrap();
+        fs::write(
+            d.join(".gemini/settings.json"),
+            r#"{"theme":"Default","hooks":{"BeforeTool":[{"matcher":"write_file","hooks":[{"type":"command","command":"./lint.sh"}]}]}}"#,
+        )
+        .unwrap();
+        let o = opts(&d, Agent::Gemini, Scope::Project);
+        apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap();
+        let v = read(&d.join(".gemini/settings.json"));
+        assert_eq!(v["theme"], "Default");
+        let groups = v["hooks"]["BeforeTool"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        let ours = groups.iter().find(|g| g["matcher"] == "*").unwrap();
+        assert!(
+            ours["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("guard --agent gemini")
+        );
+        assert_eq!(ours["hooks"][0]["timeout"], 10000);
+        apply(&in_dir(plan_uninstall(&o).unwrap(), &d)).unwrap();
+        let v = read(&d.join(".gemini/settings.json"));
+        assert_eq!(v["hooks"]["BeforeTool"].as_array().unwrap().len(), 1);
+        assert!(parse(&["gemini".into(), "--local".into()], "x".into(), "h".into()).is_err());
         let _ = fs::remove_dir_all(&d);
     }
 

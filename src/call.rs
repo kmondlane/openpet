@@ -10,6 +10,7 @@ use serde_json::Value;
 pub enum Agent {
     Claude,
     Codex,
+    Gemini,
 }
 
 impl Agent {
@@ -17,6 +18,7 @@ impl Agent {
         match s {
             "claude" => Some(Agent::Claude),
             "codex" => Some(Agent::Codex),
+            "gemini" => Some(Agent::Gemini),
             _ => None,
         }
     }
@@ -24,6 +26,7 @@ impl Agent {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
+            Agent::Gemini => "gemini",
         }
     }
 }

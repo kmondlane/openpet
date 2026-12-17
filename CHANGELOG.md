@@ -59,6 +59,12 @@ let these through.
   never a deny, and an always-allow doesn't cover a script the agent wrote or a
   line openpet can't fully read. The log records these as `allow-once` and
   `allow-always`. The agent can't run `openpet allow`.
+- Gemini CLI (issue #19): `openpet install gemini`, `openpet guard --agent
+  gemini`, and `doctor` and `scan` read `.gemini/settings.json`. Gemini's tools
+  are read as the policy's own (`run_shell_command` as `Bash`, `write_file` as
+  `Write`, `replace` as `Edit` and so on), and `protect-hooks` covers Gemini's
+  settings files. Gemini hooks can't ask, so an ask falls back to Gemini's own
+  confirmation, as with Codex. Cursor and Copilot CLI aren't done yet.
 - `openpet export --format jsonl|sarif [--since DATE|7d] [--out FILE]` writes
   the log for other tools, with its head and a fingerprint of the key, and
   `openpet verify --export FILE` checks one: every MAC with the key that signed

@@ -162,6 +162,22 @@ Then run `/hooks` in Codex to trust the new hook.
 Codex hooks can't ask, so openpet's "ask" leaves the call to Codex's own
 approval flow (it is still logged). Deny is enforced.
 
+## Live with Gemini CLI
+
+```sh
+openpet install gemini          # ~/.gemini/settings.json; --project for .gemini/settings.json
+```
+
+Restart Gemini CLI; `/hooks` lists the new `openpet` hook. Its shell, file,
+search and web-search tools are read as the policy's own `Bash`, `Read`,
+`Write`, `Edit`, `Glob`, `Grep` and `WebSearch`, so the same rules apply. Like
+Codex, Gemini CLI hooks can't ask: openpet's "ask" leaves the call to Gemini's
+own confirmation (still logged), and deny is enforced. Gemini CLI lets a call
+through when a hook crashes with any exit code but 2; openpet exits 2 when it
+can't decide, so those calls are blocked.
+
+Cursor and GitHub Copilot CLI aren't supported yet (issue #19).
+
 ## Commands
 
 | Command | What it does |

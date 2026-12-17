@@ -200,6 +200,7 @@ impl Scope {
                 paths::claude_dir().join("settings.local.json"),
                 paths::codex_dir().join("hooks.json"),
                 paths::codex_dir().join("config.toml"),
+                paths::gemini_dir().join("settings.json"),
             ]
             .into_iter()
             .filter_map(place)

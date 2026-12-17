@@ -31,7 +31,7 @@ const HELP: &str = "openpet: a pet that watches your coding agent
 
 USAGE
   openpet [watch]            Quill and the lens: live feed, chain check, usage
-  openpet guard [--agent claude|codex]
+  openpet guard [--agent claude|codex|gemini]
                              PreToolUse hook: reads the call on stdin, decides,
                              records it, answers the agent
   openpet verify [--expect HEAD]
@@ -52,7 +52,7 @@ USAGE
   openpet rename NAME        Give it a name of your own (1 to 14 letters)
   openpet react              PostToolUse hook: lets the pet react to failed
                              commands and test runs; never blocks
-  openpet install [claude|codex] [--local|--project|--user] [--dir DIR]
+  openpet install [claude|codex|gemini] [--local|--project|--user] [--dir DIR]
                   [--dry-run] [--replace-statusline]
                              Add openpet's hooks (and, for Claude Code, the
                              pet's status line) to the agent's settings file.
@@ -66,7 +66,7 @@ USAGE
                              hooks, status line, MCP servers, skills, hidden
                              instructions. Exit 1 if anything runs around the
                              guard (reads only)
-  openpet hooks [claude|codex]
+  openpet hooks [claude|codex|gemini]
                              Print the hook settings as JSON
   openpet policy             Print the built-in policy
   openpet mode [guard | watch-only]
@@ -141,14 +141,17 @@ fn hooks(agent: &str, home: &Path) -> (String, String) {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "openpet".into());
-    let a = if agent == "codex" {
-        install::Agent::Codex
-    } else {
-        install::Agent::Claude
+    let a = match agent {
+        "codex" => install::Agent::Codex,
+        "gemini" => install::Agent::Gemini,
+        _ => install::Agent::Claude,
     };
     let hint = match a {
         install::Agent::Codex => {
             "# for ~/.codex/hooks.json (or .codex/hooks.json in a trusted project); then trust it with /hooks. `openpet install codex` does this for you."
+        }
+        install::Agent::Gemini => {
+            "# for ~/.gemini/settings.json (or .gemini/settings.json in a project). `openpet install gemini` does this for you."
         }
         install::Agent::Claude => {
             "# for .claude/settings.local.json, .claude/settings.json or ~/.claude/settings.json. `openpet install` does this for you."
