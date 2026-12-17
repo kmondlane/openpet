@@ -186,8 +186,12 @@ pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry
     } else {
         v
     };
-    // Watching: log the decision, carry out only openpet's own protection.
-    let enforced = v.decision == Decision::Allow || mode::enforced(mode::watching(paths), &v.rule);
+    // Watching: log the decision, carry out only openpet's own protection,
+    // and any call that could reach openpet's files in a way the rules for
+    // them can't see.
+    let enforced = v.decision == Decision::Allow
+        || mode::enforced(mode::watching(paths), &v.rule)
+        || policy::might_reach_own_files(&call.target);
     if v.decision != Decision::Deny || !enforced {
         let scripts = policy::scripts_written(&call.tool, &call.target, &scope);
         written::record(paths, &call.session, &scripts, crate::util::now_unix_ms());
@@ -474,6 +478,52 @@ mod tests {
         // A tool openpet doesn't map keeps its name.
         let m = parse_call(&raw("mcp_github_create_issue", json!({"title": "x"})), None).unwrap();
         assert_eq!(m.tool, "mcp_github_create_issue");
+    }
+
+    /// Review: while watching, a call that could reach openpet's folder or the
+    /// hook settings in a way the rules can't spell out is still carried out.
+    #[test]
+    fn watching_still_keeps_the_agent_out_of_openpets_folder() {
+        let root = crate::realpath::tests::tmp("guard-watch-own");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let paths = Paths::new(root.join(".openpet"));
+        std::fs::create_dir_all(&paths.home).unwrap();
+        std::fs::write(paths.mode(), "watch-only\n").unwrap();
+        let policy = Policy::builtin();
+        let r = root.display().to_string();
+        let call = |cmd: &str| {
+            let raw = json!({
+                "session_id": "s1", "cwd": work, "hook_event_name": "PreToolUse",
+                "tool_name": "Bash", "tool_input": {"command": cmd},
+            });
+            judge(
+                &paths,
+                &policy,
+                &parse_call(&raw.to_string(), None).unwrap(),
+            )
+            .unwrap()
+        };
+        for cmd in [
+            format!("cd {r}/.open?et && echo '[]' > allowed.json"),
+            format!("cd {r} && rm .open*t/mode"),
+            format!("ln -s {r}/.open[p]et lnk"),
+            format!("cd $(ls -d {r}/.o*) && rm policy.toml"),
+            "cd ~/.cl?ude && cp x settings.local.json".to_string(),
+        ] {
+            let e = call(&cmd);
+            assert_ne!(e.decision, Decision::Allow, "{cmd}");
+            assert!(
+                e.enforced,
+                "watch-only lets it through: {cmd} => {} {}",
+                e.decision.as_str(),
+                e.rule
+            );
+        }
+        // Ordinary work is still only watched.
+        let e = call("curl https://example.com -o page.html");
+        assert!(!e.enforced || e.decision == Decision::Allow, "{}", e.rule);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
