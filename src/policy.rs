@@ -188,7 +188,7 @@ pub struct Explained<'a> {
     pub commands: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Verdict {
     pub decision: Decision,
     pub rule: String,
