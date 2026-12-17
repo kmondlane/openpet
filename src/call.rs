@@ -117,6 +117,17 @@ fn text_of(v: &Value) -> Option<String> {
 }
 
 /// Every string in the input, unescaped, plus each list of strings joined.
+/// Each string, number and true/false in a value, however deep.
+fn scalars(v: &Value, out: &mut dyn FnMut(String)) {
+    match v {
+        Value::String(s) => out(s.clone()),
+        Value::Number(_) | Value::Bool(_) => out(v.to_string()),
+        Value::Array(a) => a.iter().for_each(|x| scalars(x, out)),
+        Value::Object(m) => m.values().for_each(|x| scalars(x, out)),
+        Value::Null => {}
+    }
+}
+
 fn all_strings(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::String(s) => out.push(s.clone()),
@@ -397,15 +408,16 @@ impl Target {
             }
             other => all_strings(other, &mut texts),
         }
+        // Every value under a top-level field counts as that field's, so
+        // `["prod"]` or `{"name": "prod"}` can't hide what `"prod"` would show.
         let fields = match input {
-            Value::Object(m) => m
-                .iter()
-                .filter_map(|(k, v)| match v {
-                    Value::String(s) => Some((k.clone(), s.clone())),
-                    Value::Number(_) | Value::Bool(_) => Some((k.clone(), v.to_string())),
-                    _ => None,
-                })
-                .collect(),
+            Value::Object(m) => {
+                let mut out = Vec::new();
+                for (k, v) in m {
+                    scalars(v, &mut |s| out.push((k.clone(), s)));
+                }
+                out
+            }
             _ => Vec::new(),
         };
         let value = COMMAND_KEYS
