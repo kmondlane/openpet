@@ -161,6 +161,14 @@ pub struct Policy {
     pub rules: Vec<Rule>,
 }
 
+/// What `openpet explain` shows.
+pub struct Explained<'a> {
+    pub verdict: Verdict,
+    pub matched: Vec<&'a Rule>,
+    /// The shell line as openpet read it, one command each.
+    pub commands: Vec<String>,
+}
+
 #[derive(Debug)]
 pub struct Verdict {
     pub decision: Decision,
@@ -529,6 +537,33 @@ impl Policy {
 
     /// The strictest matching rule wins; ties go to the first one listed.
     pub fn decide(&self, tool: &str, t: &Target, scope: &Scope) -> Verdict {
+        self.decide_inner(tool, t, scope, None)
+    }
+
+    /// Every rule that matches a call, in policy order, and the verdict the
+    /// guard would give (which can come from a check that isn't a rule, such
+    /// as a script the agent wrote).
+    pub fn explain(&self, tool: &str, t: &Target, scope: &Scope) -> Explained<'_> {
+        let mut seen = Vec::new();
+        let verdict = self.decide_inner(tool, t, scope, Some(&mut seen));
+        let reading = t
+            .command
+            .as_ref()
+            .and_then(|c| c.line.as_deref().map(|l| shellparse::read(l, c.shell)));
+        Explained {
+            verdict,
+            matched: seen.into_iter().map(|i| &self.rules[i]).collect(),
+            commands: reading.map(|r| r.commands).unwrap_or_default(),
+        }
+    }
+
+    fn decide_inner(
+        &self,
+        tool: &str,
+        t: &Target,
+        scope: &Scope,
+        seen: Option<&mut Vec<usize>>,
+    ) -> Verdict {
         // Read the command as the shell would, so the rules also see what it
         // runs once quotes, variables, wrappers and code inside code are
         // undone.
@@ -547,7 +582,7 @@ impl Policy {
             }
             None => t,
         };
-        let verdict = self.decide_read(tool, t, scope, reading.as_ref());
+        let verdict = self.decide_read(tool, t, scope, reading.as_ref(), seen);
         if verdict.decision == Decision::Deny {
             return verdict;
         }
@@ -630,6 +665,7 @@ impl Policy {
         t: &Target,
         scope: &Scope,
         reading: Option<&shellparse::Reading>,
+        mut seen: Option<&mut Vec<usize>>,
     ) -> Verdict {
         let places = named_places(t, scope);
         // These two hold whatever the policy file says and wherever the files
@@ -658,8 +694,9 @@ impl Policy {
             .and_then(|c| c.line.as_deref());
         let spellings = spellings(t, &places);
         let mut best: Option<&Rule> = None;
-        for r in &self.rules {
-            if best.is_some_and(|b| r.decision <= b.decision) {
+        for (i, r) in self.rules.iter().enumerate() {
+            // Explaining looks at every rule; deciding skips what can't win.
+            if seen.is_none() && best.is_some_and(|b| r.decision <= b.decision) {
                 continue;
             }
             let strict = r.decision == Decision::Allow;
@@ -712,7 +749,12 @@ impl Policy {
                     && !line.is_some_and(|l| r.except.iter().any(|e| e.is_match(l)))
             };
             if matches && (!r.inside_cwd || scope.all_inside(t)) {
-                best = Some(r);
+                if let Some(seen) = seen.as_deref_mut() {
+                    seen.push(i);
+                }
+                if best.is_none_or(|b| r.decision > b.decision) {
+                    best = Some(r);
+                }
             }
         }
         match best {

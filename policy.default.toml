@@ -76,8 +76,8 @@ reason = "Only you can hide, mute or rename your pet."
 id = "guard-setup"
 decision = "deny"
 tools = ["@shell"]
-patterns = ['\bopenpet(\.exe)?"?[^|;&\n]*\s(install|uninstall|packs\s+disable)\b']
-reason = "Only you can add or remove openpet's hooks or turn off its rule packs."
+patterns = ['\bopenpet(\.exe)?"?[^|;&\n]*\s(install|uninstall|packs\s+disable|allow\s+(once|always))\b']
+reason = "Only you can add or remove openpet's hooks, turn off its rule packs or allow a call."
 
 [[rule]]
 id = "protect-hooks"

@@ -50,6 +50,15 @@ let these through.
   `send_*`, `merge_*` and so on), even when an allow lists their server. Other
   MCP tools ask until an allow lists them. `openpet replay` counts MCP calls and
   lists the MCP tools your agents used, with how each would be decided.
+- `openpet explain "COMMAND"` shows every rule that matches a call, which one
+  wins and why, and how the shell line was read; `--json` for scripts, `--tool`
+  and `--input` for calls other than shell commands (issue #15).
+- `openpet allow once "COMMAND"` lets one call that asks through within 10
+  minutes; `openpet allow always` lets that exact call through from then on
+  (`allow list`, `allow remove N`). Only an ask can be turned into an allow,
+  never a deny, and an always-allow doesn't cover a script the agent wrote or a
+  line openpet can't fully read. The log records these as `allow-once` and
+  `allow-always`. The agent can't run `openpet allow`.
 - New rule `runs-later`: writing git hooks, editor tasks, CI files, `.mcp.json`
   or `CLAUDE.md` asks.
 - `verify` notices a log that was deleted, cut short or can't be read. Commands

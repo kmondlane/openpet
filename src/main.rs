@@ -1,3 +1,4 @@
+mod allow;
 mod audit;
 mod call;
 mod companion;
@@ -57,6 +58,13 @@ USAGE
   openpet hooks [claude|codex]
                              Print the hook settings as JSON
   openpet policy             Print the built-in policy
+  openpet explain [--tool T] [--cwd DIR] [--input JSON] [--json] CMD
+                             Which rules match a call, which one wins and why
+  openpet allow once|always [--tool T] CMD
+                             Let a call that asks through, once (for 10
+                             minutes) or always. A deny stays a deny
+  openpet allow list | remove N
+                             The calls you allowed always
   openpet packs [list | show NAME | enable NAME | disable NAME]
                              Opt-in rules for databases, git, cloud and
                              containers, added after the policy's own
@@ -527,6 +535,14 @@ fn main() {
             0
         }
         "packs" => packs::run(&paths, &args.rest),
+        "explain" | "allow" => match guard::load_policy(&paths) {
+            Ok(p) if args.cmd == "explain" => allow::explain(&paths, &p, &args.rest),
+            Ok(p) => allow::run(&paths, &p, &args.rest),
+            Err(e) => {
+                eprintln!("openpet: {e}");
+                2
+            }
+        },
         "replay" => run_replay(&paths, &args.rest),
         other => {
             eprintln!("openpet: unknown command `{other}`. See `openpet --help`.");

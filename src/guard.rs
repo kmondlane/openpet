@@ -5,6 +5,7 @@
 //! Anything that goes wrong (bad input, a bad policy, a log that can't be
 //! written) blocks the call with exit code 2: no record, no action.
 
+use crate::allow;
 use crate::audit::{self, Cut, Decision, NewEntry};
 use crate::call::{Agent, Call, Target};
 use crate::packs;
@@ -88,6 +89,14 @@ fn shorten(s: &str) -> (String, Option<Cut>) {
 pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry, String> {
     let scope = Scope::new(paths, &call.cwd).with_written(written::files(paths, &call.session));
     let v = policy.decide(&call.tool, &call.target, &scope);
+    // An ask you already answered with `openpet allow`.
+    let v = allow::apply(
+        paths,
+        &call.tool,
+        &call.target.subject,
+        v,
+        crate::util::now_unix_ms(),
+    );
     if v.decision != Decision::Deny {
         let scripts = policy::scripts_written(&call.tool, &call.target, &scope);
         written::record(paths, &call.session, &scripts, crate::util::now_unix_ms());
