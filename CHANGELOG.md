@@ -54,7 +54,9 @@ let these through.
   wins and why, and how the shell line was read; `--json` for scripts, `--tool`
   and `--input` for calls other than shell commands (issue #15).
 - `openpet allow once "COMMAND"` lets one call that asks through within 10
-  minutes; `openpet allow always` lets that exact call through from then on
+  minutes; `openpet allow always` lets that exact call through from then on,
+  in the folder it was given for and only while the rule that asked is the only
+  one asking
   (`allow list`, `allow remove N`). Only an ask can be turned into an allow,
   never a deny, and an always-allow doesn't cover a script the agent wrote or a
   line openpet can't fully read. The log records these as `allow-once` and
