@@ -295,13 +295,14 @@ fn is_script_file(path: &str, content: &[String], scope: &Scope) -> bool {
 
 /// Scripts a call writes, as real paths, so that running one later asks.
 pub fn scripts_written(tool: &str, t: &Target, scope: &Scope) -> Vec<PathBuf> {
-    let Some(cwd) = scope.cwd.as_deref() else {
+    let Some(cwd) = run_dir(t, scope) else {
         return Vec::new();
     };
+    let cwd = cwd.as_path();
     let named: Vec<&str> = if writes_files(tool) {
         t.paths
             .iter()
-            .filter(|p| is_script_file(p, &t.content, scope))
+            .filter(|p| crate::util::may_be_run(p) || is_script_file(p, &t.content, scope))
             .map(String::as_str)
             .collect()
     } else {
@@ -319,10 +320,20 @@ pub fn scripts_written(tool: &str, t: &Target, scope: &Scope) -> Vec<PathBuf> {
             from_shell
                 .iter()
                 .map(String::as_str)
-                .filter(|f| crate::util::is_script_name(f)),
+                .filter(|f| crate::util::may_be_run(f)),
         )
         .filter_map(|p| resolve(p, cwd))
         .collect()
+}
+
+/// The folder a shell line runs in: its `workdir` (Codex, Gemini) when it
+/// has one, else the session's folder.
+fn run_dir(t: &Target, scope: &Scope) -> Option<PathBuf> {
+    let cwd = scope.cwd.as_deref()?;
+    match t.command.as_ref().and_then(|c| c.workdir.as_deref()) {
+        Some(w) => resolve(w, cwd),
+        None => Some(cwd.to_path_buf()),
+    }
 }
 
 /// Tools that can look at a file but not change it.
@@ -429,19 +440,24 @@ impl Policy {
         if let Some(v) = self.script_verdict(tool, t, scope) {
             return v;
         }
-        let weak = verdict.decision == Decision::Allow || verdict.rule == "default";
-        // A script the agent wrote this session asks before it runs.
+        // A script the agent wrote this session asks before it runs, whatever
+        // else asks: an answer given for that other reason must not cover it.
+        let dir = run_dir(t, scope);
         let runs_own = reading.as_ref().is_some_and(|r| {
             r.runs
                 .iter()
-                .filter_map(|f| resolve(f, scope.cwd.as_deref()?))
+                .filter_map(|f| resolve(f, dir.as_deref()?))
                 .any(|f| scope.written.contains(&f))
         });
-        if runs_own && weak {
+        if runs_own {
+            let mut reason = "Runs a script the agent wrote in this session.".to_string();
+            if verdict.decision == Decision::Ask && verdict.rule != "default" {
+                reason = format!("{reason} Also: {}", verdict.reason);
+            }
             return Verdict {
                 decision: Decision::Ask,
                 rule: "agent-script".into(),
-                reason: "Runs a script the agent wrote in this session.".into(),
+                reason,
             };
         }
         // What can't be read is never allowed quietly.
@@ -1402,6 +1418,43 @@ mod tests {
         }
         // A deny still wins.
         assert_eq!(run("Bash", "./build.sh && rm -rf ~/projects").1, "destroy");
+    }
+
+    /// Review: every way of running what the agent wrote asks as its own
+    /// script, even where another rule already asks, so an answer given for
+    /// that other rule can't cover it.
+    #[test]
+    fn agent_scripts_ask_whatever_else_asks_and_wherever_they_run() {
+        let written = [
+            "/home/kris/proj/a.py",
+            "/home/kris/proj/c",
+            "/home/kris/proj/sub/e.sh",
+            "/home/kris/proj/fetch.sh",
+        ]
+        .map(|f| resolve(f, Path::new("/")).unwrap())
+        .to_vec();
+        let scope =
+            Scope::new(&Paths::new("/home/kris/.openpet".into()), CWD).with_written(written);
+        let p = Policy::builtin();
+        let run = |input: Value| {
+            let v = p.decide("Bash", &Target::of("Bash", &input), &scope);
+            (v.decision, v.rule)
+        };
+        let ask = (Decision::Ask, "agent-script".to_string());
+        for input in [
+            json!({"command": "python a.py"}),
+            json!({"command": "sh c"}),
+            json!({"command": "./e.sh", "workdir": "sub"}),
+            json!({"command": "./fetch.sh https://example.com"}),
+        ] {
+            assert_eq!(run(input.clone()), ask, "{input}");
+        }
+        // And a Write of either kind is remembered.
+        let found = |f: &str| {
+            let t = Target::of("Write", &json!({"file_path": f, "content": "print(1)"}));
+            scripts_written("Write", &t, &scope).len()
+        };
+        assert_eq!((found("a.py"), found("c"), found("src/a.rs")), (1, 1, 0));
     }
 
     /// Issue #12: the files a call writes, so the next run of one asks.
