@@ -9,18 +9,20 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo run --release -- demo --fast
+      - run: cargo run --locked --release -- demo --fast
       - name: pin.py survives a non-UTF-8 console
         # PYTHONIOENCODING is ignored under -I, so run without it here.
         run: PYTHONIOENCODING=cp1252 python3 .claude/skills/pinning-invariants/scripts/pin.py check
   promises:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -43,7 +45,7 @@ jobs:
     # doesn't: an old default Rust, and Python printing to a cp1252 pipe.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - run: rustc --version
