@@ -8,8 +8,9 @@
 use crate::audit::{self, Cut, Decision, NewEntry};
 use crate::call::{Agent, Call, Target};
 use crate::paths::Paths;
-use crate::policy::{Policy, Scope};
+use crate::policy::{self, Policy, Scope};
 use crate::util::{hex, sha256};
+use crate::written;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 
@@ -82,8 +83,12 @@ fn shorten(s: &str) -> (String, Option<Cut>) {
 
 /// Decide and record. The entry is written before the decision is returned.
 pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry, String> {
-    let scope = Scope::new(paths, &call.cwd);
+    let scope = Scope::new(paths, &call.cwd).with_written(written::files(paths, &call.session));
     let v = policy.decide(&call.tool, &call.target, &scope);
+    if v.decision != Decision::Deny {
+        let scripts = policy::scripts_written(&call.tool, &call.target, &scope);
+        written::record(paths, &call.session, &scripts, crate::util::now_unix_ms());
+    }
     let (subject, cut) = shorten(&call.target.subject);
     audit::append(
         paths,
@@ -193,6 +198,46 @@ mod tests {
         assert!(hook_output(Agent::Codex, &e).is_none());
         let out = hook_output(Agent::Claude, &e).unwrap();
         assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "ask");
+    }
+
+    /// Issue #12, end to end: the guard remembers a script the agent wrote and
+    /// asks when that session runs it.
+    #[test]
+    fn a_script_the_agent_wrote_asks_when_run() {
+        let root = crate::realpath::tests::tmp("guard-written");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let paths = Paths::new(root.join("home"));
+        let policy = Policy::builtin();
+        let call = |session: &str, tool: &str, input: Value| {
+            let raw = json!({
+                "session_id": session, "cwd": work, "hook_event_name": "PreToolUse",
+                "tool_name": tool, "tool_input": input,
+            });
+            let e = judge(
+                &paths,
+                &policy,
+                &parse_call(&raw.to_string(), None).unwrap(),
+            )
+            .unwrap();
+            (e.decision, e.rule)
+        };
+        let write = json!({"file_path": work.join("build.sh"), "content": "#!/bin/sh\nmake\n"});
+        assert_eq!(call("s1", "Write", write).0, Decision::Allow);
+        let run = || json!({"command": "./build.sh"});
+        assert_eq!(
+            call("s1", "Bash", run()),
+            (Decision::Ask, "agent-script".into())
+        );
+        // Another session didn't write it.
+        assert_ne!(call("s2", "Bash", run()).1, "agent-script");
+        // A script written by a shell line counts too.
+        call("s2", "Bash", json!({"command": "echo make > go.sh"}));
+        assert_eq!(
+            call("s2", "Bash", json!({"command": "sh go.sh"})),
+            (Decision::Ask, "agent-script".into())
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

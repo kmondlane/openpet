@@ -172,3 +172,24 @@ mod parse_tests {
         assert_eq!(parse_rfc3339_ms(&rfc3339_ms(ms)), Some(ms));
     }
 }
+
+/// Extensions of files that a shell or script host runs directly.
+const SCRIPT_EXTENSIONS: [&str; 12] = [
+    "sh", "bash", "zsh", "ksh", "dash", "fish", "command", "ps1", "psm1", "bat", "cmd", "nu",
+];
+
+/// A file name that a shell runs as a script.
+pub fn is_script_name(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && SCRIPT_EXTENSIONS
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e))
+    })
+}
+
+/// A script: named like one, or starting with `#!`.
+pub fn is_script(path: &str, content: &[String]) -> bool {
+    is_script_name(path) || content.iter().any(|c| c.trim_start().starts_with("#!"))
+}

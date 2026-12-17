@@ -38,6 +38,10 @@ pub struct Reading {
     /// True when the line runs text it builds as it goes: `$(…)`, backticks,
     /// `<(…)` or a variable it doesn't know.
     pub dynamic: bool,
+    /// Files the line runs as programs or scripts, as written.
+    pub runs: Vec<String>,
+    /// Files the line writes: redirections, `tee`, downloads, as written.
+    pub writes: Vec<String>,
 }
 
 /// Read `line` as `shell` would. An unknown shell is read both ways.
@@ -51,6 +55,8 @@ pub fn read(line: &str, shell: Shell) -> Reading {
             let mut p = Reader::new();
             p.powershell(line, 0);
             r.spellings.extend(p.spellings);
+            r.runs.extend(p.runs);
+            r.writes.extend(p.writes);
         }
     }
     r.finish()
@@ -63,6 +69,8 @@ struct Reader {
     dynamic: bool,
     size: usize,
     work: usize,
+    runs: Vec<String>,
+    writes: Vec<String>,
 }
 
 impl Reader {
@@ -74,6 +82,8 @@ impl Reader {
             dynamic: false,
             size: 0,
             work: 0,
+            runs: Vec::new(),
+            writes: Vec::new(),
         }
     }
 
@@ -86,6 +96,8 @@ impl Reader {
             commands: self.commands,
             complete: self.complete,
             dynamic: self.dynamic,
+            runs: self.runs,
+            writes: self.writes,
         }
     }
 
@@ -172,7 +184,18 @@ impl Reader {
             }
             return (text, None);
         }
-        let words = command_words(&s.words);
+        let words = command_words(&s.words, true);
+        if let Some(first) = command_words(&s.words, false).first() {
+            if looks_like_a_file(&first.text) {
+                self.runs.push(first.text.clone());
+            }
+        }
+        for (op, w) in &s.redirs {
+            // `>`, `>>`, `>|`, `2>`, `&>`; not `>&2`.
+            if op.ends_with(['>', '|']) && (!op.contains('&') || op.starts_with('&')) {
+                self.writes.push(w.text.clone());
+            }
+        }
         if words.first().is_some_and(|w| w.unknown) {
             // The command itself comes from a variable we don't know.
             self.complete = false;
@@ -211,8 +234,16 @@ impl Reader {
         let args = &words[1..];
         let stdin_cmd = stdin_from.as_deref();
 
+        if name == "tee" {
+            self.writes.extend(
+                args.iter()
+                    .filter(|w| !w.text.starts_with('-'))
+                    .map(|w| w.text.clone()),
+            );
+        }
         // A download, and the file it writes.
         if is_download(&name) {
+            self.writes.extend(download_paths(&name, args));
             for f in download_files(&name, args, &s.redirs) {
                 a.downloads.push((f, text.clone()));
             }
@@ -238,6 +269,7 @@ impl Reader {
                 self.bash(&w.text, depth + 1);
                 self.subs_run_by(w, &interp);
             } else if let Some(f) = file.filter(|f| f.text != "-" && f.text != "/dev/stdin") {
+                self.runs.push(f.text.clone());
                 self.subs_run_by(f, &interp);
                 if let Some(dl) = runs(f) {
                     self.spell(format!("{dl} | {interp}"));
@@ -271,6 +303,7 @@ impl Reader {
                     None => self.complete = false,
                 },
                 PsArgs::File(f) => {
+                    self.runs.push(f.text.clone());
                     self.subs_run_by(f, &name);
                     if let Some(dl) = runs(f) {
                         self.spell(format!("{dl} | {name}"));
@@ -312,6 +345,7 @@ impl Reader {
                 self.code(&c.text, depth + 1);
                 self.subs_run_by(c, &name);
             } else if let Some(f) = file.filter(|f| f.text != "-") {
+                self.runs.push(f.text.clone());
                 self.subs_run_by(f, &name);
                 if let Some(dl) = runs(f) {
                     self.spell(format!("{dl} | {name}"));
@@ -413,6 +447,38 @@ impl Reader {
         };
         let name = command_name(first);
         let args = &words[1..];
+        if (first == "&" || first == ".") && !args.is_empty() {
+            self.runs.push(args[0].clone());
+        } else if looks_like_a_file(first) {
+            self.runs.push(first.clone());
+        }
+        if let Some(i) = words.iter().position(|w| w.starts_with('>')) {
+            if let Some(f) = words.get(i + 1).filter(|_| words[i].len() <= 2) {
+                self.writes.push(f.clone());
+            }
+        }
+        if matches!(
+            name.as_str(),
+            "set-content" | "add-content" | "out-file" | "tee-object"
+        ) {
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                let l = a.to_ascii_lowercase();
+                if l == "-path" || l == "-filepath" || l == "-literalpath" {
+                    self.writes.extend(it.next().cloned());
+                } else if !a.starts_with('-') {
+                    self.writes.push(a.clone());
+                    break;
+                }
+            }
+        }
+        if matches!(
+            name.as_str(),
+            "iwr" | "invoke-webrequest" | "irm" | "invoke-restmethod"
+        ) {
+            let ws: Vec<Word> = args.iter().map(|a| Word::plain(a)).collect();
+            self.writes.extend(download_paths(&name, &ws));
+        }
         match name.as_str() {
             "iex" | "invoke-expression" => {
                 let code = args.join(" ");
@@ -501,6 +567,36 @@ fn code_flags(name: &str) -> Option<&'static [&'static str]> {
         "osascript" => &["-e"],
         _ => return None,
     })
+}
+
+/// A word that names a file to run, not a command found on the PATH.
+fn looks_like_a_file(word: &str) -> bool {
+    word.contains(['/', '\\']) || crate::util::is_script_name(word)
+}
+
+/// The files a download writes, as written on the line.
+fn download_paths(name: &str, args: &[Word]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(w) = it.next() {
+        let t = w.text.as_str();
+        let takes = match name {
+            "curl" => matches!(t, "-o" | "--output"),
+            "wget" => matches!(t, "-O" | "--output-document"),
+            "aria2c" => matches!(t, "-o" | "--out"),
+            _ => t.eq_ignore_ascii_case("-outfile"),
+        };
+        if takes {
+            out.extend(it.next().map(|f| f.text.clone()));
+        } else if let Some(f) = t
+            .strip_prefix("--output=")
+            .or_else(|| t.strip_prefix("--output-document="))
+        {
+            out.push(f.to_string());
+        }
+    }
+    out.retain(|f| f != "-");
+    out
 }
 
 fn is_download(name: &str) -> bool {
@@ -671,7 +767,7 @@ fn join_words(words: &[Word]) -> String {
 
 /// The words that say what runs: without keywords, leading assignments and
 /// wrappers such as `sudo`, `env` and `xargs`.
-fn command_words(words: &[Word]) -> Vec<Word> {
+fn command_words(words: &[Word], strip_path: bool) -> Vec<Word> {
     let mut i = 0;
     loop {
         // Keywords and assignments in front.
@@ -724,7 +820,7 @@ fn command_words(words: &[Word]) -> Vec<Word> {
         }
     }
     let mut out: Vec<Word> = words[i.min(words.len())..].to_vec();
-    if let Some(first) = out.first_mut() {
+    if let Some(first) = out.first_mut().filter(|_| strip_path) {
         if first.text.contains(['/', '\\']) {
             first.text = command_name(&first.text);
         }
@@ -1593,7 +1689,7 @@ fn render(seq: &Seq) -> String {
             .map(|s| match &s.group {
                 Some(g) => format!("( {} )", render(g)),
                 None => {
-                    let mut t = command_words(&s.words)
+                    let mut t = command_words(&s.words, true)
                         .iter()
                         .map(|w| quote(&w.text))
                         .collect::<Vec<_>>()
@@ -1623,7 +1719,7 @@ fn seq_output(seq: &Seq, bodies: &[String]) -> Option<String> {
     let mut feed: Option<String> = None;
     for s in pipeline {
         s.group.is_none().then_some(())?;
-        let words = command_words(&s.words);
+        let words = command_words(&s.words, true);
         if words.iter().any(|w| w.unknown) {
             return None;
         }

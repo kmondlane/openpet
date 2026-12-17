@@ -87,9 +87,10 @@ every way the promise could break.
 
 ## Known gaps (honest list)
 
-- **Tests and builds run code the agent wrote.** Write/Edit content isn't
-  checked, only the path, and `cargo test` or `npm run build` then runs it as
-  you. That code can read your keys, openpet's key too, and rewrite the log with
+- **Tests and builds run code the agent wrote.** A script the agent writes is
+  read for what it runs and asks before it runs, and a key written into any
+  file asks. But source code isn't scripts: `cargo test` or `npm run build`
+  still runs what the agent wrote, as you. That code can read your keys, openpet's key too, and rewrite the log with
   it so that `verify` passes. Only a sandbox underneath (Claude Code's, Codex's)
   stops this.
 - **Same user, same files.** For the same reason, any process you run can read

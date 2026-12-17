@@ -241,8 +241,16 @@ pub fn score(policy: &Policy, paths: &Paths, calls: &[Call]) -> Scored {
         shell: Tally::default(),
         by_rule: BTreeMap::new(),
     };
+    // Scripts each session wrote so far, as the guard would remember them.
+    let mut written: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
     for c in calls {
-        let v = policy.decide(&c.tool, &c.target, &Scope::new(paths, &c.cwd));
+        let own = written.get(&c.session).cloned().unwrap_or_default();
+        let scope = Scope::new(paths, &c.cwd).with_written(own);
+        let v = policy.decide(&c.tool, &c.target, &scope);
+        if v.decision != Decision::Deny {
+            let new = crate::policy::scripts_written(&c.tool, &c.target, &scope);
+            written.entry(c.session.clone()).or_default().extend(new);
+        }
         s.all.add(v.decision);
         if is_shell(&c.tool) {
             s.shell.add(v.decision);
