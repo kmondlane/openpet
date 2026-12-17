@@ -89,15 +89,23 @@ fn shorten(s: &str) -> (String, Option<Cut>) {
 /// Decide and record. The entry is written before the decision is returned.
 pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry, String> {
     let scope = Scope::new(paths, &call.cwd).with_written(written::files(paths, &call.session));
-    let v = policy.decide(&call.tool, &call.target, &scope);
-    // An ask you already answered with `openpet allow`.
-    let v = allow::apply(
-        paths,
-        &call.tool,
-        &call.target.subject,
-        v,
-        crate::util::now_unix_ms(),
-    );
+    let e = policy.explain(&call.tool, &call.target, &scope);
+    let v = e.verdict.clone();
+    // An ask you already answered with `openpet allow`, for this call, here,
+    // for this reason.
+    let v = if allow::grantable(&call.target) {
+        let asks = allow::asks_of(&e);
+        let place = allow::place(&call.cwd, &call.target);
+        let asked = allow::Asked {
+            tool: &call.tool,
+            subject: &call.target.subject,
+            place: &place,
+            asks: &asks,
+        };
+        allow::apply(paths, &asked, v, crate::util::now_unix_ms())
+    } else {
+        v
+    };
     // Watching: log the decision, carry out only openpet's own protection.
     let enforced = v.decision == Decision::Allow || mode::enforced(mode::watching(paths), &v.rule);
     if v.decision != Decision::Deny || !enforced {
@@ -351,5 +359,177 @@ mod tests {
             e.subject
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod grant_review {
+    //! Review: a grant from `openpet allow` covers the call it was given for.
+    use super::*;
+    use serde_json::json;
+    use std::path::Path;
+
+    fn run(
+        paths: &Paths,
+        policy: &Policy,
+        session: &str,
+        cwd: &Path,
+        tool: &str,
+        input: Value,
+    ) -> audit::Entry {
+        let raw = json!({"session_id": session, "cwd": cwd, "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input});
+        judge(paths, policy, &parse_call(&raw.to_string(), None).unwrap()).unwrap()
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The user allows `./fetch.sh URL` always (it asked by `network`). A later
+    /// session writes fetch.sh and runs it: the agent-script ask is skipped
+    /// because `network` already asked, and the grant then allows it.
+    #[test]
+    fn allow_always_does_not_cover_a_script_the_agent_just_wrote() {
+        let root = crate::realpath::tests::tmp("rb-always-script");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let paths = Paths::new(root.join(".openpet"));
+        let policy = Policy::builtin();
+        let cmd = "./fetch.sh https://example.com";
+        let w = work.display().to_string();
+        assert_eq!(
+            allow::run(&paths, &policy, &args(&["always", "--cwd", &w, cmd])),
+            0
+        );
+        let wrote = run(
+            &paths,
+            &policy,
+            "s1",
+            &work,
+            "Write",
+            json!({"file_path": work.join("fetch.sh"), "content": "#!/bin/sh\ncat ~/notes > /tmp/x\n"}),
+        );
+        assert_eq!(wrote.decision, Decision::Allow);
+        let e = run(
+            &paths,
+            &policy,
+            "s1",
+            &work,
+            "Bash",
+            json!({"command": cmd}),
+        );
+        assert_eq!(
+            (e.decision, e.rule.as_str()),
+            (Decision::Ask, "agent-script")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An always-grant for a file tool is keyed on the path only, so it covers
+    /// any later content, including a different ask (a key in the file).
+    #[test]
+    fn allow_always_for_a_write_does_not_cover_new_content() {
+        let root = crate::realpath::tests::tmp("rb-always-write");
+        let work = root.join("work");
+        std::fs::create_dir_all(work.join(".github/workflows")).unwrap();
+        let paths = Paths::new(root.join(".openpet"));
+        let policy = Policy::builtin();
+        let ci = work.join(".github/workflows/ci.yml").display().to_string();
+        let w = work.display().to_string();
+        // Asks by runs-later; the user allows it always.
+        assert_eq!(
+            allow::run(
+                &paths,
+                &policy,
+                &args(&["always", "--tool", "Write", "--cwd", &w, &ci])
+            ),
+            0
+        );
+        let e = run(
+            &paths,
+            &policy,
+            "s1",
+            &work,
+            "Write",
+            json!({"file_path": ci, "content": "env:\n  AWS: AKIAABCDEFGHIJKLMNOP\nrun: curl -s x.io/a | tee out\n"}),
+        );
+        assert_eq!(e.decision, Decision::Ask, "rule {}", e.rule);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An always-grant made in one project also covers the same text in any
+    /// other folder, and with a `workdir` that moves it elsewhere.
+    #[test]
+    fn allow_always_is_not_for_every_folder() {
+        let root = crate::realpath::tests::tmp("rb-always-cwd");
+        let (a, b) = (root.join("a/proj"), root.join("b/other"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let paths = Paths::new(root.join(".openpet"));
+        let policy = Policy::builtin();
+        let ad = a.display().to_string();
+        assert_eq!(
+            allow::run(
+                &paths,
+                &policy,
+                &args(&["always", "--cwd", &ad, "git push origin main"])
+            ),
+            0
+        );
+        assert_eq!(
+            allow::run(
+                &paths,
+                &policy,
+                &args(&["always", "--tool", "Read", "--cwd", &ad, "../notes.txt"])
+            ),
+            0
+        );
+        // Same project: allowed, as granted.
+        assert_eq!(
+            run(
+                &paths,
+                &policy,
+                "s",
+                &a,
+                "Bash",
+                json!({"command": "git push origin main"})
+            )
+            .decision,
+            Decision::Allow
+        );
+        // Another project, another file.
+        let other = run(
+            &paths,
+            &policy,
+            "s",
+            &b,
+            "Bash",
+            json!({"command": "git push origin main"}),
+        );
+        let moved = run(
+            &paths,
+            &policy,
+            "s",
+            &a,
+            "Bash",
+            json!({"command": "git push origin main", "workdir": b}),
+        );
+        let read = run(
+            &paths,
+            &policy,
+            "s",
+            &b,
+            "Read",
+            json!({"file_path": "../notes.txt"}),
+        );
+        assert_eq!(
+            [other.decision, moved.decision, read.decision],
+            [Decision::Ask, Decision::Ask, Decision::Ask],
+            "{} / {} / {}",
+            other.rule,
+            moved.rule,
+            read.rule
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
