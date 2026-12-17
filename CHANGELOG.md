@@ -1,5 +1,90 @@
 # Changelog
 
+## 0.4.0
+
+Stricter blocking and a friendlier first run. Nothing to reinstall: the hooks
+are the same as in 0.3.0. If you have your own `policy.toml`, compare it with
+`openpet policy` to pick up the new `destroy` and `pipe-to-shell` patterns.
+
+### Now blocked (these used to ask)
+
+- Paths are read from wherever the line moves to (#34). `cd ~/.aws; cat
+  credentials`, `cd ~/.claude && echo {} > settings.json`, a Codex or Gemini
+  `workdir` of `~/.aws`, `HOME=~/.aws; cat ~/credentials`,
+  `Set-Location ~\.aws; gc credentials` and
+  `New-PSDrive -Name K -Root ~\.aws; gc K:\credentials` are denied by
+  `secrets` or `protect-hooks`, like the same command with the full path.
+  openpet follows `cd`, `pushd`, `chdir`, `Set-Location`/`sl`/`Push-Location`,
+  `git`/`tar`/`make -C`, the call's `workdir`, `HOME=` (also with `env`,
+  `export` and before a nested shell), `New-PSDrive`/`ndr` and `subst`, and
+  keeps every place a line may have moved to, not only the last. Past 16 places
+  the line counts as not fully read, which never allows.
+- `git clean` with `-f` or `--force` in any flag group (`-f`, `-fd`, `-fdx`,
+  `-xdf`, also after `git -C dir`) is denied by `destroy` (#36).
+- `dd` with `if=` or `of=` anywhere after it is denied by `destroy` (#36).
+  Before, only `dd if=` was.
+- `find … -delete` is denied by `destroy`, like `rm -rf` (#37).
+- PowerShell parameters written with an en dash, em dash or horizontal bar in
+  place of `-` are read as plain `-`, so `Remove-Item –Recurse –Force src` is
+  denied by `destroy` and every other PowerShell pattern applies to them too
+  (#36).
+- `[scriptblock]::Create(…)` and `InvokeScript(…)` around a download are
+  denied by `pipe-to-shell`, as `iex` already was (#36).
+- Ask and deny rules that name an MCP server also cover that server when a
+  plugin brings it: a rule for `server = "github"` now covers
+  `mcp__plugin_engineering_github__…` (#38). The built-in rules and packs
+  already used `server = "*"` or `@mcp`, so this only changes your own rules.
+
+### Still asks
+
+- `git clean -n` and `git clean --dry-run`.
+- `find -exec`, and `find` without `-delete`.
+- A PowerShell line that downloads a file and then runs it
+  (`iwr URL -OutFile a.ps1; ./a.ps1`) asks under `network`; the same thing in
+  bash is denied. The two shells' readers track this differently.
+- An allow rule for `server = "github"` doesn't cover a plugin's copy of that
+  server; write `server = "plugin_*_github"` to allow it. Until then its tools
+  ask.
+- A line that moves through more than 16 places.
+
+### First run and CLI
+
+- `openpet --help` is grouped and starts with the commands that only read
+  (replay, scan, demo, explain). `openpet help CMD` and `openpet CMD --help`
+  show one command (#33).
+- Unknown options, missing values and extra words are errors with a hint
+  ("Did you mean `--days`?"), and a mistyped command suggests the closest one.
+  Before, `openpet replay --dayz 3` replayed 30 days, `verify --expect` with no
+  head printed a check mark and `verify --export` with no file checked the log
+  (#33).
+- `hooks` and `install` with an agent openpet doesn't support say which agents
+  it does support. Before, `openpet hooks cursor` printed Claude Code's settings
+  (#33).
+- `openpet replay` with nothing found lists the Claude Code and Codex folders it
+  read and what it found in each, says Gemini CLI sessions aren't read yet, and
+  shows `--days 90`, `CLAUDE_CONFIG_DIR`/`CODEX_HOME` and the `--calls FILE`
+  format. The report fits 80 columns and ends with the next commands to try
+  (#35).
+- `openpet export` on a fresh install says there's nothing to export yet. A log
+  that was written and then deleted still reports as deleted (#35).
+- A `policy.toml` that doesn't parse names its file, says the guard blocks every
+  call until it's fixed, and says how to go back to the built-in policy. Doctor,
+  explain, allow and replay all use this wording. A bad packs list points at
+  `openpet packs disable` (#35).
+- `doctor` names Gemini CLI and points at `openpet replay` when nothing is
+  hooked in. The watch screen's empty state points at `openpet install` and the
+  demo (#35).
+- The README quick start leads with what only reads (replay, explain, scan),
+  then watch-only and install, and documents the `--calls` line format (#35).
+
+### Inside
+
+- Rule matching is split into `Rule::is_for`, `Rule::matches` and
+  `Rule::allows`, with no change in behaviour: `openpet explain --json` gives the
+  same output before and after for 4,698 calls (#39).
+- `pins/inv1_denies.sh` uses `find . -exec python3 evil.py {} +` as its example
+  of a call that must ask, since `find . -delete` is now denied (#36).
+
 ## 0.3.0
 
 Security fixes from an adversarial review. **Run `openpet install` again to get
