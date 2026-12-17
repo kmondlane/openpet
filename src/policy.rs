@@ -83,7 +83,19 @@ impl Mcp {
                         || (matches!(x, b'_' | b'-') && matches!(y, b'_' | b'-'))
                 })
         };
-        self.server.is_match(server)
+        // A plugin's server is `plugin_<plugin>_<server>`. Ask and deny rules
+        // that name the server cover it too; an allow has to name it as the
+        // tool does (`plugin_*_github`), so a plugin can't borrow an allow.
+        let plugin_server = || {
+            server
+                .get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("plugin_"))
+                .map(|_| &server[7..])
+                .into_iter()
+                .flat_map(|rest| rest.match_indices('_').map(move |(i, _)| &rest[i + 1..]))
+                .any(|s| !s.is_empty() && self.server.is_match(s))
+        };
+        (self.server.is_match(server) || (!all && plugin_server()))
             && (self.tools.is_empty() || self.tools.iter().any(|g| g.is_match(name)))
             && self.fields.iter().all(|(k, re)| {
                 let mut values = t
@@ -1094,6 +1106,67 @@ mod tests {
                 fs_all,
                 "mcp__fs__read_file",
                 json!({"path": "/home/kris/proj/a.txt"})
+            )
+            .0,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn mcp_rules_reach_servers_that_plugins_bring() {
+        // Claude Code names a plugin's server `plugin_<plugin>_<server>`.
+        let no_merge = "[[rule]]\nid = \"no-merge\"\ndecision = \"deny\"\nmcp = { server = \"github\", tools = [\"merge*\"] }\nreason = \"r\"\n";
+        for tool in [
+            "mcp__github__merge_pull_request",
+            "mcp__plugin_engineering_github__merge_pull_request",
+            "mcp__plugin_product-management_github__merge_pull_request",
+        ] {
+            assert_eq!(
+                with_rules(no_merge, tool, json!({})),
+                (Decision::Deny, "no-merge".into()),
+                "{tool}"
+            );
+        }
+        for tool in [
+            "mcp__plugin_engineering_notgithub__merge_pull_request",
+            "mcp__plugin_github_other__merge_pull_request",
+        ] {
+            assert_ne!(
+                with_rules(no_merge, tool, json!({})).0,
+                Decision::Deny,
+                "{tool}"
+            );
+        }
+        let ask = "[[rule]]\nid = \"sql\"\ndecision = \"ask\"\nmcp = { server = \"postgres\", fields = { database = \"prod\" } }\nreason = \"r\"\n";
+        assert_eq!(
+            with_rules(
+                ask,
+                "mcp__plugin_data_postgres__query",
+                json!({"database": "prod"})
+            ),
+            (Decision::Ask, "sql".into())
+        );
+        // An allow still has to name the server as the tool does.
+        let reads = "[[rule]]\nid = \"gh-reads\"\ndecision = \"allow\"\nmcp = { server = \"github\", tools = [\"get_*\"] }\nreason = \"r\"\n";
+        assert_ne!(
+            with_rules(
+                reads,
+                "mcp__plugin_engineering_github__get_issue",
+                json!({})
+            )
+            .0,
+            Decision::Allow
+        );
+        assert_eq!(
+            with_rules(reads, "mcp__github__get_issue", json!({})).0,
+            Decision::Allow
+        );
+        let plugin_reads = reads.replace("server = \"github\"", "server = \"plugin_*_github\"");
+        assert_eq!(
+            with_rules(
+                &plugin_reads,
+                "mcp__plugin_engineering_github__get_issue",
+                json!({})
             )
             .0,
             Decision::Allow
