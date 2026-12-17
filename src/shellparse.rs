@@ -416,7 +416,18 @@ impl Reader {
         for (pipeline, op) in &stmts {
             let mut texts = Vec::new();
             for cmd in pipeline {
-                texts.push(self.ps_command(cmd, depth));
+                // PowerShell takes an en dash, em dash or horizontal bar for
+                // the `-` in front of a parameter.
+                let cmd: Vec<String> = cmd
+                    .iter()
+                    .map(
+                        |w| match w.strip_prefix(['\u{2013}', '\u{2014}', '\u{2015}']) {
+                            Some(rest) => format!("-{rest}"),
+                            None => w.clone(),
+                        },
+                    )
+                    .collect();
+                texts.push(self.ps_command(&cmd, depth));
             }
             let text = texts.join(" | ");
             if texts.len() > 1 {
