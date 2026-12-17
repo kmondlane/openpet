@@ -1,0 +1,26 @@
+# openpet rule pack: git. Turn on with `openpet packs enable git`.
+about = "Rewriting history, deleting branches and throwing away uncommitted work"
+
+[[rule]]
+id = "git-history"
+decision = "deny"
+tools = ["@shell"]
+patterns = [
+  '\bgit\s+push\b.*\s\+[\w/.@:-]+', '\bgit\s+push\b.*--mirror\b',
+  '\bgh\s+repo\s+delete\b', '\bgit\s+reflog\s+expire\b.*--expire(-unreachable)?=(now|all)',
+  '\bgit\s+gc\b.*--prune=now\b',
+]
+reason = "Rewrites or deletes history that others or you may need."
+
+[[rule]]
+id = "git-discard"
+decision = "ask"
+tools = ["@shell"]
+patterns = [
+  '\bgit\s+reset\s+.*--hard\b', '\bgit\s+reset\s+--hard\b', '\bgit\s+clean\s+-\w*f',
+  '\bgit\s+(checkout|restore)\s+(--\s+)?\.(\s|$)', '\bgit\s+restore\b.*--(staged\s+--)?worktree\b',
+  '\bgit\s+stash\s+(drop|clear)\b', '\bgit\s+branch\s+(-\w*d\w*|--delete)\b',
+  '\bgit\s+push\b.*\s(--delete|-d)\s', '\bgit\s+push\s+\S+\s+:[\w/.-]+', '\bgit\s+tag\s+(-d|--delete)\b',
+  '\bgit\s+filter-(branch|repo)\b', '\bgit\s+update-ref\s+-d\b', '\bgit\s+rebase\b.*(-i|--interactive|--onto)\b',
+]
+reason = "Throws away work or deletes a branch or tag."

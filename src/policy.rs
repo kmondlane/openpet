@@ -45,6 +45,15 @@ struct RawRule {
     content: bool,
 }
 
+/// A rule pack: a summary and rules that can only ask or deny.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPack {
+    #[allow(dead_code)]
+    about: String,
+    rule: Vec<RawRule>,
+}
+
 /// A command line an allow rule accepts: these first words, these options and
 /// nothing else.
 #[derive(Deserialize)]
@@ -344,68 +353,90 @@ fn only_reads(tool: &str) -> bool {
     )
 }
 
+fn build_rule(r: RawRule) -> Result<Rule, String> {
+    if r.patterns.is_empty() && r.command.is_empty() {
+        return Err(format!("policy rule {}: no patterns or commands", r.id));
+    }
+    // A command list only matches what it fully understands, so a deny
+    // written with one would be easy to slip past.
+    if !r.command.is_empty() && r.decision != Decision::Allow {
+        return Err(format!(
+            "policy rule {}: only an allow can list commands; use patterns",
+            r.id
+        ));
+    }
+    if r.content && r.decision == Decision::Allow {
+        return Err(format!(
+            "policy rule {}: only an ask or deny can match what a file says",
+            r.id
+        ));
+    }
+    if !r.except.is_empty() && r.decision == Decision::Allow {
+        return Err(format!(
+            "policy rule {}: only an ask or deny can have exceptions",
+            r.id
+        ));
+    }
+    let regex = |p: &str| {
+        RegexBuilder::new(p)
+            .case_insensitive(true)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| format!("policy rule {}: {e}", r.id))
+    };
+    let patterns = r
+        .patterns
+        .iter()
+        .map(|p| regex(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    // The whole command or nothing.
+    let except = r
+        .except
+        .iter()
+        .map(|p| regex(&format!(r"\A(?:{p})\z")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Rule {
+        id: r.id,
+        decision: r.decision,
+        tools: r.tools,
+        patterns,
+        commands: r.command,
+        except,
+        reason: r.reason,
+        inside_cwd: r.inside_cwd,
+        content: r.content,
+    })
+}
+
 impl Policy {
     pub fn parse(text: &str) -> Result<Policy, String> {
         let raw: RawPolicy = toml::from_str(text).map_err(|e| format!("policy: {e}"))?;
-        let mut rules = Vec::new();
-        for r in raw.rule {
-            if r.patterns.is_empty() && r.command.is_empty() {
-                return Err(format!("policy rule {}: no patterns or commands", r.id));
-            }
-            // A command list only matches what it fully understands, so a deny
-            // written with one would be easy to slip past.
-            if !r.command.is_empty() && r.decision != Decision::Allow {
-                return Err(format!(
-                    "policy rule {}: only an allow can list commands; use patterns",
-                    r.id
-                ));
-            }
-            if r.content && r.decision == Decision::Allow {
-                return Err(format!(
-                    "policy rule {}: only an ask or deny can match what a file says",
-                    r.id
-                ));
-            }
-            if !r.except.is_empty() && r.decision == Decision::Allow {
-                return Err(format!(
-                    "policy rule {}: only an ask or deny can have exceptions",
-                    r.id
-                ));
-            }
-            let regex = |p: &str| {
-                RegexBuilder::new(p)
-                    .case_insensitive(true)
-                    .size_limit(1 << 20)
-                    .build()
-                    .map_err(|e| format!("policy rule {}: {e}", r.id))
-            };
-            let patterns = r
-                .patterns
-                .iter()
-                .map(|p| regex(p))
-                .collect::<Result<Vec<_>, _>>()?;
-            // The whole command or nothing.
-            let except = r
-                .except
-                .iter()
-                .map(|p| regex(&format!(r"\A(?:{p})\z")))
-                .collect::<Result<Vec<_>, _>>()?;
-            rules.push(Rule {
-                id: r.id,
-                decision: r.decision,
-                tools: r.tools,
-                patterns,
-                commands: r.command,
-                except,
-                reason: r.reason,
-                inside_cwd: r.inside_cwd,
-                content: r.content,
-            });
-        }
+        let rules = raw
+            .rule
+            .into_iter()
+            .map(build_rule)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Policy {
             default: raw.default,
             rules,
         })
+    }
+
+    /// Add a rule pack's rules after the policy's own. Their ids get the
+    /// pack's name in front, so the log says where a block came from.
+    pub fn add_pack(&mut self, name: &str, text: &str) -> Result<(), String> {
+        let raw: RawPack = toml::from_str(text).map_err(|e| format!("pack {name}: {e}"))?;
+        for mut r in raw.rule {
+            if r.decision == Decision::Allow {
+                return Err(format!(
+                    "pack {name}, rule {}: a pack can only ask or deny",
+                    r.id
+                ));
+            }
+            r.id = format!("{name}/{}", r.id);
+            self.rules.push(build_rule(r)?);
+        }
+        Ok(())
     }
 
     pub fn builtin() -> Policy {

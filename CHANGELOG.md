@@ -34,6 +34,15 @@ let these through.
   `secret-in-file` asks when a private key or a well-known token format (AWS,
   GitHub, GitLab, Slack, Anthropic, OpenAI, Stripe, Google, npm) is written into
   any file. Rules can match what a file says with `content = true`.
+- Opt-in rule packs (issue #17): `openpet packs enable databases|git|cloud|containers`.
+  They deny one-call wipes such as `prisma migrate reset`, `DROP TABLE`,
+  `supabase db reset`, `git push origin +main`, `railway volume delete`,
+  `terraform destroy`, `kubectl delete` and `docker system prune`, and ask on
+  migrations, `git reset --hard`, branch deletes, production deploys and
+  privileged containers. A pack can only ask or deny, its rules are logged as
+  `pack/rule`, and an unknown pack name blocks every call until fixed. The
+  agent can't run `openpet packs disable`. `openpet replay --packs a,b` scores
+  packs on your own history before you turn them on.
 - New rule `runs-later`: writing git hooks, editor tasks, CI files, `.mcp.json`
   or `CLAUDE.md` asks.
 - `verify` notices a log that was deleted, cut short or can't be read. Commands

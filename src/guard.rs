@@ -7,6 +7,7 @@
 
 use crate::audit::{self, Cut, Decision, NewEntry};
 use crate::call::{Agent, Call, Target};
+use crate::packs;
 use crate::paths::Paths;
 use crate::policy::{self, Policy, Scope};
 use crate::util::{hex, sha256};
@@ -47,11 +48,13 @@ pub fn parse_call(raw: &str, forced: Option<Agent>) -> Result<Call, String> {
 }
 
 pub fn load_policy(paths: &Paths) -> Result<Policy, String> {
-    match std::fs::read_to_string(paths.policy()) {
-        Ok(text) => Policy::parse(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Policy::builtin()),
-        Err(e) => Err(format!("can't read policy: {e}")),
-    }
+    let mut policy = match std::fs::read_to_string(paths.policy()) {
+        Ok(text) => Policy::parse(&text)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Policy::builtin(),
+        Err(e) => return Err(format!("can't read policy: {e}")),
+    };
+    packs::add_to(&mut policy, &packs::enabled(paths)?)?;
+    Ok(policy)
 }
 
 /// Keep the start and the end, so padding can't push the real command off the

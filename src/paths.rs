@@ -54,6 +54,10 @@ impl Paths {
     pub fn seen(&self) -> PathBuf {
         self.home.join("seen.json")
     }
+    /// The rule packs turned on, one name a line.
+    pub fn packs(&self) -> PathBuf {
+        self.home.join("packs")
+    }
     /// Scripts the agent wrote, per session.
     pub fn written(&self) -> PathBuf {
         self.home.join("written.json")

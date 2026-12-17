@@ -182,7 +182,8 @@ approval flow (it is still logged). Deny is enforced.
 | `openpet doctor [--dir DIR]` | Check the install: policy, log, pet, and which settings files run openpet. Flags a hook that points at an openpet that's no longer there. Reads only |
 | `openpet hooks [claude\|codex]` | Print the hook settings as plain JSON (where they go is printed on stderr) |
 | `openpet policy` | Print the built-in policy |
-| `openpet replay [--calls FILE] [--days N] [--policy FILE] [--examples]` | Score a policy on the tool calls your Claude Code and Codex sessions really made (last 30 days by default) before you switch it on. Shows how many calls it would allow, ask about or block, and which rules decided. Reads only: nothing runs and nothing is logged. `--examples` prints one call per rule, so keep that output to yourself |
+| `openpet packs [list\|show NAME\|enable NAME\|disable NAME]` | Opt-in rules for databases, git, cloud and containers, added after the policy's own |
+| `openpet replay [--calls FILE] [--days N] [--policy FILE] [--packs A,B] [--examples]` | Score a policy on the tool calls your Claude Code and Codex sessions really made (last 30 days by default) before you switch it on. Shows how many calls it would allow, ask about or block, and which rules decided. Reads only: nothing runs and nothing is logged. `--examples` prints one call per rule, so keep that output to yourself |
 
 `--home DIR` uses another folder; `--demo` uses the demo folder.
 
@@ -202,6 +203,25 @@ really inside the workspace (links are followed) and a short list of exact
 commands such as `git status` and `cargo test`. A command that chains, redirects,
 uses a wildcard or has an option that isn't listed asks you instead. Run
 `openpet replay` to see what that means for your own sessions.
+
+### Rule packs
+
+The tools that do the most damage in one call get their own packs, off until
+you turn them on:
+
+```sh
+openpet packs                      # what's there and what's on
+openpet replay --packs git,cloud   # what they'd have caught in your sessions
+openpet packs enable git cloud
+```
+
+`databases` covers Prisma, Drizzle, Rails, Django, Supabase, raw SQL and Redis;
+`git` covers rewriting history, branch deletes and throwing away work; `cloud`
+covers AWS, GCP, Azure, Kubernetes, Helm, Terraform, Pulumi, Vercel, Railway,
+Fly and Heroku; `containers` covers Docker and Podman. Each denies the calls that
+wipe data and asks on the ones that change it. Packs only add asks and denies, so
+turning one on never lets through anything the policy blocked. The files are in
+[`packs/`](packs).
 
 To start the log over, delete both `audit.jsonl` and `anchor` in `~/.openpet`.
 With only the log gone, `verify` reports it as deleted.
