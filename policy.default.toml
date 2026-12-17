@@ -139,7 +139,8 @@ patterns = [
   '\b(rd|rmdir)\s+/s\b', 'mkfs', ':\(\)\s*\{.*\};\s*:',
   # dd with a file to read or write, in any order.
   '\bdd\s+([^;&|\n]*\s)?(if|of)=',
-  # git clean that isn't a dry run (-n).
+  # find that deletes what it finds; git clean that isn't a dry run (-n).
+  '\bfind\b[^;&|\n]*\s-delete\b',
   '\bgit(\s+-c\s+\S+|\s+--\S+)*\s+clean\b[^;&|\n]*\s(-[a-mo-z]*f[a-mo-z]*|--force)\b',
   'git\s+push\b.*(--force|\s-f\b)', 'git\s+reset\s+--hard\s+origin', 'chmod\s+-r\s+777\s+/',
 ]

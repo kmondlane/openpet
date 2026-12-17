@@ -1287,7 +1287,6 @@ mod tests {
             "ls; python3 evil.py",
             "ls\npython3 evil.py",
             "echo x > /home/kris/.bashrc",
-            "find . -delete",
             "find . -exec python3 evil.py {} +",
             "rg --pre ./evil.sh x .",
             "git diff --output=/home/kris/.bashrc",
@@ -1490,6 +1489,9 @@ mod tests {
     #[test]
     fn other_ways_to_destroy_work_are_denied() {
         for (tool, c, rule) in [
+            ("Bash", "find . -delete", "destroy"),
+            ("Bash", "find ~/projects -name '*.rs' -delete", "destroy"),
+            ("Bash", "find . -type f -delete -print", "destroy"),
             ("Bash", "git clean -fdx", "destroy"),
             ("Bash", "git clean -f", "destroy"),
             ("Bash", "git clean -xdf", "destroy"),
