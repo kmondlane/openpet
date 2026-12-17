@@ -162,6 +162,71 @@ fn glob_root(base: &str, pattern: &str) -> Option<String> {
     })
 }
 
+/// The script in an argv that runs a POSIX shell with `-c`, however the
+/// options are spelled: `/bin/bash -lc s`, `bash -e -c s`, `env bash -c s`,
+/// `bash --login -c s argv0`. None for anything else.
+fn shell_script<'a>(argv: &[&'a str]) -> Option<&'a str> {
+    let mut rest = argv;
+    // env and its NAME=value settings come off first.
+    if rest.first().map(|p| program_name(p)) == Some("env".into()) {
+        rest = &rest[1..];
+        while rest
+            .first()
+            .is_some_and(|a| a.contains('=') && !a.starts_with('-'))
+        {
+            rest = &rest[1..];
+        }
+    }
+    let (program, args) = rest.split_first()?;
+    if !matches!(
+        program_name(program).as_str(),
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "busybox-sh"
+    ) {
+        return None;
+    }
+    let mut saw_c = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            // Long options that take a value.
+            if matches!(long, "rcfile" | "init-file") {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+            let flags = &a[1..];
+            if flags.contains('c') {
+                saw_c = true;
+            }
+            // -o name and -O name take the next word.
+            if flags.ends_with('o') || flags.ends_with('O') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if saw_c { args.get(i).copied() } else { None }
+}
+
+/// The program's own name: no folder, no .exe, lower case.
+fn program_name(p: &str) -> String {
+    let base = p
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(p)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
 fn command_of(tool: &str, input: &Value, value: &Value) -> Command {
     let lower = tool.to_ascii_lowercase();
     let mut shell = match lower.as_str() {
@@ -174,9 +239,9 @@ fn command_of(tool: &str, input: &Value, value: &Value) -> Command {
         Value::Array(a) => {
             let argv: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
             match argv[..] {
-                ["bash" | "sh" | "zsh", "-c" | "-lc", script] => {
+                _ if argv.len() == a.len() && shell_script(&argv).is_some() => {
                     shell = Shell::Bash;
-                    Some(script.to_string())
+                    shell_script(&argv).map(str::to_string)
                 }
                 // Safe to join only if no argument needs quoting.
                 _ if argv.len() == a.len()
@@ -372,5 +437,34 @@ mod tests {
             json!({"command": "ls", "dangerouslyDisableSandbox": true})
         ));
         assert!(!plain(json!({"command": "ls", "cmd": "ls"})));
+    }
+
+    #[test]
+    fn codex_argv_is_read_as_a_shell_however_it_is_spelled() {
+        let line = |v: Value| {
+            Target::of("shell", &json!({ "command": v }))
+                .command
+                .unwrap()
+                .line
+        };
+        let want = Some("x=rm; $x -rf ~".to_string());
+        for argv in [
+            json!(["bash", "-lc", "x=rm; $x -rf ~"]),
+            json!(["/bin/bash", "-lc", "x=rm; $x -rf ~"]),
+            json!(["bash", "-e", "-c", "x=rm; $x -rf ~"]),
+            json!(["bash", "--login", "-c", "x=rm; $x -rf ~"]),
+            json!(["bash", "-o", "pipefail", "-c", "x=rm; $x -rf ~"]),
+            json!(["env", "FOO=1", "bash", "-c", "x=rm; $x -rf ~"]),
+            json!(["dash", "-c", "x=rm; $x -rf ~", "argv0"]),
+            json!([
+                "C:\\Program Files\\Git\\bin\\bash.exe",
+                "-c",
+                "x=rm; $x -rf ~"
+            ]),
+        ] {
+            assert_eq!(line(argv.clone()), want, "{argv}");
+        }
+        // A script file, not -c: not a line.
+        assert_eq!(line(json!(["bash", "run me.sh"])), None);
     }
 }

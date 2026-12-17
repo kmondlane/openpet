@@ -765,6 +765,38 @@ mod tests {
         assert_eq!(ruling("Write", f, wt, "/h").0, Decision::Allow);
     }
 
+    /// Review: a secret named after a git revision, and ignore files that can
+    /// make rg read a hidden secret.
+    #[test]
+    fn secrets_in_git_objects_and_ignore_files() {
+        for c in [
+            "git show HEAD:.env",
+            "git show :.env",
+            "git show HEAD~3:.ssh/config",
+        ] {
+            assert_eq!(d("Bash", c), (Decision::Deny, "secrets".into()), "{c}");
+        }
+        for f in [".ignore", ".rgignore", ".gitignore", "sub/.ignore"] {
+            assert_eq!(d("Write", f), (Decision::Ask, "runs-later".into()), "{f}");
+        }
+    }
+
+    /// Review: recursive deletes the first pattern missed.
+    #[test]
+    fn recursive_deletes_in_any_flag_order_are_denied() {
+        for c in [
+            "rm -r --force ~/projects",
+            "rm --recursive -f ~/projects",
+            "rm -rv -f ~/projects",
+            "rm ~/projects -rf",
+            "rm -r ~/projects -f",
+        ] {
+            assert_eq!(d("Bash", c), (Decision::Deny, "destroy".into()), "{c}");
+        }
+        // Flags of another command on the same line don't count.
+        assert_ne!(d("Bash", "rm -r build; grep -f x y").0, Decision::Deny);
+    }
+
     #[test]
     fn a_deny_cannot_use_a_command_list() {
         let bad = "default = \"ask\"\n[[rule]]\nid = \"x\"\ndecision = \"deny\"\ntools = [\"*\"]\nreason = \"r\"\n[[rule.command]]\nrun = [\"ls\"]\n";
