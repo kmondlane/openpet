@@ -10,6 +10,12 @@
 //! out again as the plain command it amounts to, so `bash <(curl URL)` is also
 //! checked as `curl URL | bash`.
 //!
+//! It also follows where the line moves: after `cd`, `pushd`, `Set-Location`,
+//! a `workdir`, `HOME=` or a drive made with `New-PSDrive` or `subst`, each
+//! later command is also written with its relative paths, `~` and drive
+//! letters spelled out from every place the line may have moved to, so
+//! `cd ~/.aws; cat credentials` is also checked as `cat ~/.aws/credentials`.
+//!
 //! It only ever adds spellings for the strict rules to look at. Where it can't
 //! follow the line, it says so (`complete` is false) and the policy never
 //! allows the call quietly.
@@ -46,13 +52,26 @@ pub struct Reading {
 
 /// Read `line` as `shell` would. An unknown shell is read both ways.
 pub fn read(line: &str, shell: Shell) -> Reading {
-    let mut r = Reader::new();
+    read_in(line, shell, None)
+}
+
+/// Read `line` as `shell` would when it starts in `dir` (a `workdir`, as
+/// written), so its relative paths are also spelled from there.
+pub fn read_in(line: &str, shell: Shell, dir: Option<&str>) -> Reading {
+    let start = || {
+        let mut r = Reader::new();
+        if let Some(d) = dir.filter(|d| !d.is_empty()) {
+            r.places.dirs.push(d.to_string());
+        }
+        r
+    };
+    let mut r = start();
     match shell {
         Shell::Bash => r.bash(line, 0),
         Shell::PowerShell => r.powershell(line, 0),
         Shell::Unknown => {
             r.bash(line, 0);
-            let mut p = Reader::new();
+            let mut p = start();
             p.powershell(line, 0);
             r.spellings.extend(p.spellings);
             r.runs.extend(p.runs);
@@ -62,7 +81,54 @@ pub fn read(line: &str, shell: Shell) -> Reading {
     r.finish()
 }
 
+/// Most places a line may move to that are followed. More than this and the
+/// line is not read completely.
+const MAX_MOVES: usize = 16;
+
+/// Where the rest of a line may run, and what `~` and drive letters may stand
+/// for, as written on the line. Every place it may have moved to is kept, not
+/// only the last, so `cd ~/.aws || cd /tmp` still counts `~/.aws`.
+#[derive(Default)]
+struct Places {
+    /// Folders the line may have moved to with `cd` and the like.
+    dirs: Vec<String>,
+    /// What `~` may stand for besides the real home, from `HOME=`.
+    homes: Vec<String>,
+    /// Drives made on the line: (`k:`, the folder it stands for).
+    drives: Vec<(String, String)>,
+}
+
+/// A path that starts from the current folder: not an option, a URL, an
+/// absolute path, `~` or a drive.
+fn is_relative_path(w: &str) -> bool {
+    !w.is_empty()
+        && !w.starts_with(['-', '/', '\\', '~', '$'])
+        && !w.contains("://")
+        && !has_drive(w)
+}
+
+/// `C:\x`, `C:x` or `K:`: starts with a drive letter or a drive name.
+fn has_drive(w: &str) -> bool {
+    w.split_once(':')
+        .is_some_and(|(d, _)| !d.is_empty() && d.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// `dir` and `rest`, with the separator `dir` uses.
+fn join_path(dir: &str, rest: &str) -> String {
+    let sep = if dir.contains('\\') && !dir.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let rest = rest.trim_start_matches(['/', '\\']);
+    if rest.is_empty() {
+        return dir.to_string();
+    }
+    format!("{}{sep}{rest}", dir.trim_end_matches(['/', '\\']))
+}
+
 struct Reader {
+    places: Places,
     spellings: Vec<String>,
     commands: Vec<String>,
     complete: bool,
@@ -76,6 +142,7 @@ struct Reader {
 impl Reader {
     fn new() -> Reader {
         Reader {
+            places: Places::default(),
             spellings: Vec::new(),
             commands: Vec::new(),
             complete: true,
@@ -108,6 +175,195 @@ impl Reader {
         }
         self.size += s.len();
         self.spellings.push(s);
+    }
+
+    // ---------------------------------------------------------------- places
+
+    /// The line may now run in `target`: from wherever it was before, if
+    /// `target` is relative.
+    fn moved_to(&mut self, target: &str) {
+        if target.is_empty() || target == "-" {
+            return;
+        }
+        let mut new = vec![target.to_string()];
+        if is_relative_path(target) {
+            new.extend(self.places.dirs.iter().map(|d| join_path(d, target)));
+        }
+        for d in new {
+            if self.places.dirs.contains(&d) {
+                continue;
+            }
+            if self.places.dirs.len() >= MAX_MOVES {
+                self.complete = false;
+                return;
+            }
+            self.places.dirs.push(d);
+        }
+    }
+
+    /// `~` may now stand for `home`.
+    fn home_is(&mut self, home: &str) {
+        if home.is_empty() || home == "~" || self.places.homes.iter().any(|h| h == home) {
+            return;
+        }
+        if self.places.homes.len() >= MAX_MOVES {
+            self.complete = false;
+            return;
+        }
+        self.places.homes.push(home.to_string());
+    }
+
+    /// `drive` (`k:`) now stands for `root`.
+    fn drive_is(&mut self, drive: &str, root: &str) {
+        let drive = format!("{}:", drive.trim_end_matches(':').to_ascii_lowercase());
+        if drive.len() < 2 || root.is_empty() {
+            return;
+        }
+        if self.places.drives.len() >= MAX_MOVES {
+            self.complete = false;
+            return;
+        }
+        self.places.drives.push((drive, root.to_string()));
+    }
+
+    /// Spell `name args` again from every place the line may have moved to,
+    /// with `~` and drives spelled out.
+    fn spell_moved(&mut self, name: &str, args: &[String]) {
+        let p = &self.places;
+        if p.dirs.is_empty() && p.homes.is_empty() && p.drives.is_empty() {
+            return;
+        }
+        let mut versions: Vec<Vec<String>> = vec![args.to_vec()];
+        for dir in &p.dirs {
+            if args.iter().any(|a| is_relative_path(a)) {
+                versions.push(
+                    args.iter()
+                        .map(|a| {
+                            if is_relative_path(a) {
+                                join_path(dir, a)
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect(),
+                );
+            }
+        }
+        let mut more = Vec::new();
+        for v in &versions {
+            for home in &p.homes {
+                let tilde = |a: &str| a == "~" || a.starts_with("~/") || a.starts_with("~\\");
+                if v.iter().any(|a| tilde(a)) {
+                    more.push(
+                        v.iter()
+                            .map(|a| {
+                                if tilde(a) {
+                                    join_path(home, &a[1..])
+                                } else {
+                                    a.clone()
+                                }
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            for (drive, root) in &p.drives {
+                let on = |a: &str| {
+                    a.get(..drive.len())
+                        .is_some_and(|d| d.eq_ignore_ascii_case(drive))
+                };
+                if v.iter().any(|a| on(a)) {
+                    more.push(
+                        v.iter()
+                            .map(|a| {
+                                if on(a) {
+                                    join_path(root, &a[drive.len()..])
+                                } else {
+                                    a.clone()
+                                }
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
+        versions.extend(more);
+        for v in versions.into_iter().skip(1) {
+            let mut text = name.to_string();
+            for a in &v {
+                text.push(' ');
+                text.push_str(&quote(a));
+            }
+            self.spell(text);
+        }
+    }
+
+    /// Follow a command that moves the line or names a place: `cd`, `pushd`,
+    /// `Set-Location`, `New-PSDrive`, `subst`. Every other command is spelled
+    /// from the places the line may have moved to.
+    fn places_of(&mut self, name: &str, args: &[String]) {
+        let positional = || args.iter().filter(|a| !a.starts_with('-'));
+        match name {
+            "cd" | "chdir" | "pushd" | "sl" | "set-location" | "push-location" => {
+                let named = args.iter().position(|a| {
+                    matches!(
+                        a.to_ascii_lowercase().as_str(),
+                        "-path" | "-literalpath" | "-lp" | "-pspath"
+                    )
+                });
+                let target = match named {
+                    Some(i) => args.get(i + 1),
+                    None => positional().next(),
+                };
+                self.moved_to(target.map_or("~", String::as_str));
+            }
+            "new-psdrive" | "ndr" | "mount" => {
+                let mut name = None;
+                let mut root = None;
+                let mut pos = Vec::new();
+                let mut it = args.iter();
+                while let Some(a) = it.next() {
+                    let l = a.to_ascii_lowercase();
+                    if !l.starts_with('-') {
+                        pos.push(a);
+                    } else if "-name".starts_with(&l) && l.len() >= 2 {
+                        name = it.next();
+                    } else if "-root".starts_with(&l) && l.len() >= 2 {
+                        root = it.next();
+                    } else if ["-psprovider", "-scope", "-description", "-credential"]
+                        .iter()
+                        .any(|f| f.starts_with(&l) && l.len() >= 3)
+                    {
+                        it.next();
+                    }
+                }
+                let name = name.or(pos.first().copied());
+                let root = root.or(pos.get(2).copied());
+                if let (Some(n), Some(r)) = (name, root) {
+                    self.drive_is(n, r);
+                }
+            }
+            "subst" => {
+                let pos: Vec<&String> = positional().filter(|a| !a.starts_with('/')).collect();
+                if let [drive, root, ..] = pos[..] {
+                    self.drive_is(drive, root);
+                }
+            }
+            // `git -C DIR`, `tar -C DIR`: this command alone runs there.
+            "git" | "tar" | "make" if args.iter().any(|a| a == "-C") => {
+                let saved = self.places.dirs.clone();
+                let dirs = args
+                    .windows(2)
+                    .filter(|w| w[0] == "-C")
+                    .map(|w| w[1].clone());
+                for d in dirs.collect::<Vec<_>>() {
+                    self.moved_to(&d);
+                }
+                self.spell_moved(name, args);
+                self.places.dirs = saved;
+            }
+            _ => self.spell_moved(name, args),
+        }
     }
 
     // ------------------------------------------------------------------ bash
@@ -226,6 +482,15 @@ impl Reader {
             }
         }
         let stdin = here.or(stdin);
+        // `HOME=` here or before, wherever it is on the command: what `~`
+        // means to this command or the code it runs.
+        for w in &s.words {
+            if let Some(("HOME", v)) = w.assign.as_ref().map(|(k, v)| (k.as_str(), v.as_str())) {
+                if !w.unknown {
+                    self.home_is(v);
+                }
+            }
+        }
         self.commands.push(text.clone());
         if words.is_empty() {
             return (text, None);
@@ -233,6 +498,10 @@ impl Reader {
         let name = command_name(&words[0].text);
         let args = &words[1..];
         let stdin_cmd = stdin_from.as_deref();
+
+        let mut named: Vec<String> = args.iter().map(|w| w.text.clone()).collect();
+        named.extend(s.redirs.iter().map(|(_, w)| w.text.clone()));
+        self.places_of(&name, &named);
 
         if name == "tee" {
             self.writes.extend(
@@ -458,6 +727,7 @@ impl Reader {
         };
         let name = command_name(first);
         let args = &words[1..];
+        self.places_of(&name, args);
         if (first == "&" || first == ".") && !args.is_empty() {
             self.runs.push(args[0].clone());
         } else if looks_like_a_file(first) {

@@ -15,9 +15,11 @@
 #   command is also read the way the shell would run it: variables set on the
 #   line filled in, wrappers like `sudo` and `env` taken off, and code handed to
 #   `bash -c`, `eval`, a heredoc, `python -c` or `pwsh -EncodedCommand` read as
-#   the command it is. What a file tool writes is only checked by rules with
-#   `content = true`, but when the file is a script (named like one, or starting
-#   with `#!`), every deny rule also reads it as if it were run now.
+#   the command it is, and its paths are also read from wherever the line
+#   moves to with `cd`, `Set-Location`, `git -C`, a `workdir` or `HOME=`.
+#   What a file tool writes is only checked by rules with `content = true`,
+#   but when the file is a script (named like one, or starting with `#!`),
+#   every deny rule also reads it as if it were run now.
 # - Allow rules check them against the call's subject only: the command, the
 #   file path or the URL. For a shell, every command on the line has to match,
 #   and a line openpet can't fully read is never allowed.
