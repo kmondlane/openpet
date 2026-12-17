@@ -1,6 +1,7 @@
 mod allow;
 mod audit;
 mod call;
+mod cli;
 mod companion;
 mod demo;
 mod doctor;
@@ -26,74 +27,6 @@ mod written;
 use paths::Paths;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
-
-const HELP: &str = "openpet: a pet that watches your coding agent
-
-USAGE
-  openpet [watch]            Quill and the lens: live feed, chain check, usage
-  openpet guard [--agent claude|codex|gemini]
-                             PreToolUse hook: reads the call on stdin, decides,
-                             records it, answers the agent
-  openpet verify [--expect HEAD]
-                             Check the audit chain (exit 1 if broken)
-  openpet verify --export FILE [--expect HEAD]
-                             Check an export: links always, MACs with your key
-  openpet export [--format jsonl|sarif] [--since DATE|Nd] [--out FILE]
-                             The log for other tools, with its head
-  openpet demo [--fast] [--no-tamper]
-                             Play a prompt-injected agent through the guard
-  openpet statusline         Your pet beside Claude Code's prompt: an animated
-                             sprite, a speech bubble when something happens,
-                             its name and the guard's counts
-  openpet card               Your pet's card: name, rarity, look, stats
-  openpet pet                Pet it (hearts for a moment)
-  openpet mute | unmute      Hide or show its speech bubble
-  openpet off | on           Hide or show the pet (the guard keeps running)
-  openpet rename NAME        Give it a name of your own (1 to 14 letters)
-  openpet react              PostToolUse hook: lets the pet react to failed
-                             commands and test runs; never blocks
-  openpet install [claude|codex|gemini] [--local|--project|--user] [--dir DIR]
-                  [--dry-run] [--replace-statusline]
-                             Add openpet's hooks (and, for Claude Code, the
-                             pet's status line) to the agent's settings file.
-                             Keeps your other settings; backs the file up first.
-                             Claude default: .claude/settings.local.json here
-  openpet uninstall [same options]
-                             Take openpet's hooks back out
-  openpet doctor [--dir DIR]  Check the install: policy, log, pet, and which
-                             settings files run openpet (reads only)
-  openpet scan [DIR]          What an agent started in DIR would load and run:
-                             hooks, status line, MCP servers, skills, hidden
-                             instructions. Exit 1 if anything runs around the
-                             guard (reads only)
-  openpet hooks [claude|codex|gemini]
-                             Print the hook settings as JSON
-  openpet policy             Print the built-in policy
-  openpet mode [guard | watch-only]
-                             Watch-only logs what openpet would decide and
-                             blocks nothing (it still guards its own files)
-  openpet explain [--tool T] [--cwd DIR] [--input JSON] [--json] CMD
-                             Which rules match a call, which one wins and why
-  openpet allow once|always [--tool T] CMD
-                             Let a call that asks through, once (for 10
-                             minutes) or always. A deny stays a deny
-  openpet allow list | remove N
-                             The calls you allowed always
-  openpet packs [list | show NAME | enable NAME | disable NAME]
-                             Opt-in rules for databases, git, cloud and
-                             containers, added after the policy's own
-  openpet replay [--calls FILE] [--days N] [--policy FILE] [--packs A,B]
-                 [--examples]
-                             Score the policy on the tool calls your agents
-                             made (Claude Code and Codex logs, last 30 days),
-                             without running or logging anything
-
-OPTIONS
-  --home DIR   Use DIR instead of $OPENPET_HOME or ~/.openpet
-  --demo       Use the demo folder that `openpet demo` writes to
-  -h, --help   This help
-  -V, --version
-";
 
 struct Args {
     cmd: String,
@@ -443,13 +376,38 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if flag(&args.rest, "-h") || flag(&args.rest, "--help") || args.cmd == "help" {
-        print!("{HELP}");
+    if args.cmd == "help" {
+        // `openpet help` or `openpet help CMD`.
+        match args.rest.first() {
+            None => print!("{}", cli::help()),
+            Some(c) => match cli::find(c) {
+                Some(c) => print!("{}", cli::help_for(c)),
+                None => {
+                    eprintln!("openpet: {}", cli::unknown_command(c));
+                    std::process::exit(2);
+                }
+            },
+        }
+        return;
+    }
+    if flag(&args.rest, "-h") || flag(&args.rest, "--help") {
+        match cli::find(&args.cmd) {
+            Some(c) if args.cmd != "watch" => print!("{}", cli::help_for(c)),
+            _ => print!("{}", cli::help()),
+        }
         return;
     }
     if flag(&args.rest, "-V") || flag(&args.rest, "--version") {
         println!("openpet {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    let Some(spec) = cli::find(&args.cmd) else {
+        eprintln!("openpet: {}", cli::unknown_command(&args.cmd));
+        std::process::exit(2);
+    };
+    if let Err(e) = cli::check(spec, &args.rest) {
+        eprintln!("openpet: {e} See `openpet help {}`.", spec.names[0]);
+        std::process::exit(2);
     }
     let paths = match (&args.home, args.demo || args.cmd == "demo") {
         (Some(h), _) => Paths::new(h.clone()),
@@ -557,6 +515,10 @@ fn main() {
         }
         "hooks" => {
             let agent = args.rest.first().map(String::as_str).unwrap_or("claude");
+            if !cli::AGENTS.contains(&agent) {
+                eprintln!("openpet: {}", cli::unsupported_agent(agent));
+                std::process::exit(2);
+            }
             let (where_, json) = hooks(agent, &full(&paths.home));
             eprintln!("{where_}");
             print!("{json}");
@@ -592,7 +554,8 @@ fn main() {
         },
         "replay" => run_replay(&paths, &args.rest),
         other => {
-            eprintln!("openpet: unknown command `{other}`. See `openpet --help`.");
+            // The table and this match disagree: a bug, not a user error.
+            eprintln!("openpet: `{other}` is listed but not wired up");
             2
         }
     };
