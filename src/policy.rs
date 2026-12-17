@@ -69,16 +69,35 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn covers(&self, tool: &str, t: &Target) -> bool {
+    /// `all`: every value under a named field has to match (for an allow);
+    /// otherwise one is enough (for an ask or deny). A field's name matches
+    /// whatever its case, and `_` matches `-`.
+    fn covers(&self, tool: &str, t: &Target, all: bool) -> bool {
         let Some((server, name)) = mcp_parts(tool) else {
             return false;
         };
+        let same = |a: &str, b: &str| {
+            a.len() == b.len()
+                && a.bytes().zip(b.bytes()).all(|(x, y)| {
+                    x.eq_ignore_ascii_case(&y)
+                        || (matches!(x, b'_' | b'-') && matches!(y, b'_' | b'-'))
+                })
+        };
         self.server.is_match(server)
             && (self.tools.is_empty() || self.tools.iter().any(|g| g.is_match(name)))
-            && self
-                .fields
-                .iter()
-                .all(|(k, re)| t.fields.iter().any(|(fk, fv)| fk == k && re.is_match(fv)))
+            && self.fields.iter().all(|(k, re)| {
+                let mut values = t
+                    .fields
+                    .iter()
+                    .filter(|(fk, _)| same(fk, k))
+                    .map(|(_, v)| v);
+                if all {
+                    let v: Vec<_> = values.collect();
+                    !v.is_empty() && v.iter().all(|v| re.is_match(v))
+                } else {
+                    values.any(|v| re.is_match(v))
+                }
+            })
     }
 }
 
@@ -719,7 +738,7 @@ impl Policy {
             let for_tool = match &r.mcp {
                 // An allow never quietly lets through an MCP tool that runs
                 // commands.
-                Some(m) => m.covers(tool, t) && !(strict && t.command.is_some()),
+                Some(m) => m.covers(tool, t, strict) && !(strict && t.command.is_some()),
                 None => r.tools.iter().any(|name| match name.as_str() {
                     "*" => true,
                     // To ask and deny rules, any tool that takes a command is a
@@ -900,6 +919,39 @@ mod tests {
         assert_eq!(
             with_rules(some, "mcp__github__search_code", json!({})).0,
             Decision::Ask
+        );
+    }
+
+    /// Review: a field can't dodge a deny by its shape or its case, and an
+    /// allow by field needs every value under it to match.
+    #[test]
+    fn mcp_fields_hold_for_other_shapes_of_the_same_value() {
+        let prod = "[[rule]]\nid = \"no-prod\"\ndecision = \"deny\"\nmcp = { server = \"postgres\", fields = { database = \"prod.*\" } }\nreason = \"r\"\n";
+        for input in [
+            json!({"database": ["prod-eu"]}),
+            json!({"database": {"name": "prod-eu"}}),
+            json!({"Database": "prod-eu"}),
+            json!({"database": ["staging", "prod-eu"]}),
+        ] {
+            assert_eq!(
+                with_rules(prod, "mcp__postgres__query", input.clone()).0,
+                Decision::Deny,
+                "{input}"
+            );
+        }
+        let mine = "[[rule]]\nid = \"mine\"\ndecision = \"allow\"\nmcp = { server = \"github\", fields = { owner = \"kris\" } }\nreason = \"r\"\n";
+        assert_eq!(
+            with_rules(mine, "mcp__github__get_issue", json!({"owner": "kris"})).0,
+            Decision::Allow
+        );
+        assert_ne!(
+            with_rules(
+                mine,
+                "mcp__github__get_issue",
+                json!({"owner": ["kris", "other"]})
+            )
+            .0,
+            Decision::Allow
         );
     }
 
