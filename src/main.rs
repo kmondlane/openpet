@@ -372,6 +372,15 @@ fn run_replay(paths: &Paths, rest: &[String]) -> i32 {
         "{}",
         replay::report(&calls, &name, &scored, flag(rest, "--examples"))
     );
+    if let Some(n) = value(rest, "--top") {
+        match n.parse::<usize>() {
+            Ok(n) => print!("{}", replay::top(&scored, n)),
+            Err(_) => {
+                eprintln!("openpet: --top needs a whole number, like `--top 30`");
+                return 2;
+            }
+        }
+    }
     0
 }
 
