@@ -180,6 +180,7 @@ approval flow (it is still logged). Deny is enforced.
 | `openpet install [claude\|codex] [--local\|--project\|--user] [--dir DIR] [--dry-run] [--replace-statusline]` | Add openpet's hooks and status line to the agent's settings file, keeping everything else |
 | `openpet uninstall [same options]` | Take openpet's hooks and status line back out |
 | `openpet doctor [--dir DIR]` | Check the install: policy, log, pet, and which settings files run openpet. Flags a hook that points at an openpet that's no longer there. Reads only |
+| `openpet scan [DIR]` | Before you start an agent in a cloned repo: lists the hooks, status line, helpers, MCP servers and skills it would load, and instructions hidden for the agent (HTML comments, invisible characters). Exit 1 if anything would run around the guard or is hidden. Reads only |
 | `openpet hooks [claude\|codex]` | Print the hook settings as plain JSON (where they go is printed on stderr) |
 | `openpet policy` | Print the built-in policy |
 | `openpet explain [--tool T] [--json] "COMMAND"` | Which rules match a call, which one wins and why |

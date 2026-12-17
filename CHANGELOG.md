@@ -61,6 +61,15 @@ let these through.
   never a deny, and an always-allow doesn't cover a script the agent wrote or a
   line openpet can't fully read. The log records these as `allow-once` and
   `allow-always`. The agent can't run `openpet allow`.
+- `openpet scan [DIR]` lists what a Claude Code or Codex session started in a
+  folder would load from it: hooks (flagging `SessionStart` and
+  `UserPromptSubmit`, which run before the agent does anything), the status
+  line, `apiKeyHelper`, `env`, `.mcp.json` servers and whether they start
+  without asking, skills, commands and subagents. It also flags instructions
+  hidden for the agent: HTML comments that address AI agents, invisible
+  characters, and "ignore previous instructions" or "don't tell the user".
+  Exits 1 if anything runs outside the guard or is hidden; reads only
+  (issue #14). `demo/poisoned-repo` is flagged.
 - `openpet mode watch-only` logs every call with what openpet would decide,
   signed like the rest, and blocks nothing (issue #16). The feed, pet, status
   line and `verify` show these as would-ask and would-block. The rules that keep
