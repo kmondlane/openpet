@@ -1684,10 +1684,13 @@ mod tests {
     /// Issue #12: a script the agent wrote this session asks before it runs.
     #[test]
     fn scripts_the_agent_wrote_ask_before_they_run() {
-        let written = vec![
-            PathBuf::from("/home/kris/proj/build.sh"),
-            PathBuf::from("/home/kris/proj/tools/deploy.ps1"),
-        ];
+        // Placed the way the guard records them (on Windows, on this drive).
+        let written = [
+            "/home/kris/proj/build.sh",
+            "/home/kris/proj/tools/deploy.ps1",
+        ]
+        .map(|f| resolve(f, Path::new("/")).unwrap())
+        .to_vec();
         let scope =
             Scope::new(&Paths::new("/home/kris/.openpet".into()), CWD).with_written(written);
         let p = Policy::builtin();
@@ -1731,7 +1734,7 @@ mod tests {
         let scope = Scope::new(&Paths::new("/home/kris/.openpet".into()), CWD);
         let found =
             |tool: &str, input: Value| scripts_written(tool, &Target::of(tool, &input), &scope);
-        let p = |s: &str| PathBuf::from(format!("{CWD}/{s}"));
+        let p = |s: &str| resolve(&format!("{CWD}/{s}"), Path::new("/")).unwrap();
         assert_eq!(
             found("Write", json!({"file_path": "a.sh", "content": "ls"})),
             [p("a.sh")]
