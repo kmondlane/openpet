@@ -14,6 +14,7 @@ mod pet;
 mod policy;
 mod realpath;
 mod replay;
+mod scan;
 mod seen;
 mod shellparse;
 mod shellwords;
@@ -56,6 +57,10 @@ USAGE
                              Take openpet's hooks back out
   openpet doctor [--dir DIR]  Check the install: policy, log, pet, and which
                              settings files run openpet (reads only)
+  openpet scan [DIR]          What an agent started in DIR would load and run:
+                             hooks, status line, MCP servers, skills, hidden
+                             instructions. Exit 1 if anything runs around the
+                             guard (reads only)
   openpet hooks [claude|codex]
                              Print the hook settings as JSON
   openpet policy             Print the built-in policy
@@ -543,6 +548,7 @@ fn main() {
             print!("{json}");
             0
         }
+        "scan" => scan::run(&args.rest),
         "doctor" => {
             let dir = match value(&args.rest, "--dir") {
                 Some(d) => PathBuf::from(d),
