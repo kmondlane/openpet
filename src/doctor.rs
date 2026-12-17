@@ -224,10 +224,7 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         Ok(_) => out.push(line(Level::Ok, "policy: built in")),
         Err(e) => out.push(line(
             Level::Fail,
-            format!(
-                "policy: {e}. Every call is blocked until {} is fixed or removed.",
-                paths.policy().display()
-            ),
+            format!("policy: {}", policy_problem(paths, &e)),
         )),
     }
 
@@ -331,7 +328,7 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         out.push(line(
             Level::Warn,
             format!(
-                "openpet isn't wired into Claude Code or Codex for {}. Run `openpet install` there.",
+                "openpet isn't hooked into Claude Code, Codex or Gemini CLI for {}. Run `openpet install` there (`openpet install codex` or `gemini` for the others). To see what it would do first, without installing: `openpet replay`.",
                 dir.display()
             ),
         ));
@@ -350,6 +347,31 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         println!("{mark} {}", l.text);
     }
     code
+}
+
+/// What's wrong with the policy, and what to do about it, in words for a
+/// person: which file, that the guard blocks everything meanwhile, and the way
+/// back. `err` is what loading the policy said.
+pub fn policy_problem(paths: &Paths, err: &str) -> String {
+    let file = paths.policy();
+    let detail = err.trim_end();
+    if let Some(toml) = detail.strip_prefix("policy: ") {
+        let mut msg = format!(
+            "{} doesn't parse, so the guard blocks every call until it's fixed. Fix it, or delete it to go back to the built-in policy (`openpet policy` prints that one).",
+            file.display()
+        );
+        for l in toml.lines() {
+            msg.push_str("\n    ");
+            msg.push_str(l);
+        }
+        return msg;
+    }
+    if detail.starts_with(&paths.packs().display().to_string()) {
+        return format!(
+            "{detail}. The guard blocks every call until the list is fixed; `openpet packs disable NAME` takes a name out."
+        );
+    }
+    format!("{detail}. The guard blocks every call until this is fixed.")
 }
 
 /// Sessions in the last day where tool calls ran without a guard entry.
@@ -456,6 +478,29 @@ mod tests {
         // A day later it's history, not a live problem.
         let out = heartbeat(&entries, &s, now + 2 * 24 * 60 * 60 * 1000);
         assert_eq!(out[0].level, Level::Ok);
+    }
+
+    #[test]
+    fn a_broken_policy_names_the_file_and_the_way_back() {
+        let paths = Paths::new(std::path::PathBuf::from("/h"));
+        let Err(err) = crate::policy::Policy::parse("garbage = [") else {
+            panic!("parsed");
+        };
+        let msg = policy_problem(&paths, &err);
+        assert!(
+            msg.starts_with(&format!("{} doesn't parse", paths.policy().display())),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("delete it to go back to the built-in policy"),
+            "{msg}"
+        );
+        // The parser's own detail is kept, indented under the message.
+        assert!(msg.contains("\n    TOML parse error at line 1"), "{msg}");
+        assert!(!msg.contains("policy: policy:"), "{msg}");
+
+        let packs = format!("{}: no pack called `x`", paths.packs().display());
+        assert!(policy_problem(&paths, &packs).contains("openpet packs disable"));
     }
 
     #[test]

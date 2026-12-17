@@ -289,8 +289,17 @@ fn pet_command(paths: &Paths, cmd: &str, rest: &[String]) -> i32 {
 }
 
 fn run_replay(paths: &Paths, rest: &[String]) -> i32 {
-    let calls = match value(rest, "--calls") {
-        Some(f) => match replay::read_calls_file(std::path::Path::new(&f)) {
+    let days = match value(rest, "--days").map(|d| d.parse::<u64>()) {
+        None => 30,
+        Some(Ok(d)) => d,
+        Some(Err(_)) => {
+            eprintln!("openpet: --days needs a whole number, like `--days 90`");
+            return 2;
+        }
+    };
+    let calls_file = value(rest, "--calls");
+    let calls = match &calls_file {
+        Some(f) => match replay::read_calls_file(std::path::Path::new(f)) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("openpet: {e}");
@@ -298,14 +307,6 @@ fn run_replay(paths: &Paths, rest: &[String]) -> i32 {
             }
         },
         None => {
-            let days = match value(rest, "--days").map(|d| d.parse::<u64>()) {
-                None => 30,
-                Some(Ok(d)) => d,
-                Some(Err(_)) => {
-                    eprintln!("openpet: --days needs a whole number");
-                    return 2;
-                }
-            };
             let mut c = replay::read_claude(&paths::claude_dir(), days);
             c.extend(replay::read_codex(&paths::codex_dir(), days));
             c
@@ -332,7 +333,7 @@ fn run_replay(paths: &Paths, rest: &[String]) -> i32 {
                 },
             ),
             Err(e) => {
-                eprintln!("openpet: {e}");
+                eprintln!("openpet: {}", doctor::policy_problem(paths, &e));
                 return 2;
             }
         },
@@ -357,7 +358,13 @@ fn run_replay(paths: &Paths, rest: &[String]) -> i32 {
         name = format!("{name}, trying packs {}", list.join(", "));
     }
     if calls.is_empty() {
-        println!("No tool calls found to replay.");
+        match &calls_file {
+            Some(f) => println!("No tool calls in {f}."),
+            None => print!(
+                "{}",
+                replay::nothing_found(&paths::claude_dir(), &paths::codex_dir(), days)
+            ),
+        }
         return 0;
     }
     let scored = replay::score(&policy, paths, &calls);
@@ -548,7 +555,7 @@ fn main() {
             Ok(p) if args.cmd == "explain" => allow::explain(&paths, &p, &args.rest),
             Ok(p) => allow::run(&paths, &p, &args.rest),
             Err(e) => {
-                eprintln!("openpet: {e}");
+                eprintln!("openpet: {}", doctor::policy_problem(&paths, &e));
                 2
             }
         },
