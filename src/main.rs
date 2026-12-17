@@ -16,6 +16,7 @@ mod shellparse;
 mod shellwords;
 mod tui;
 mod util;
+mod written;
 
 use paths::Paths;
 use std::io::{IsTerminal, Read};

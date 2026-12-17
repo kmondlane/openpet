@@ -54,6 +54,10 @@ impl Paths {
     pub fn seen(&self) -> PathBuf {
         self.home.join("seen.json")
     }
+    /// Scripts the agent wrote, per session.
+    pub fn written(&self) -> PathBuf {
+        self.home.join("written.json")
+    }
 }
 
 pub fn claude_dir() -> PathBuf {

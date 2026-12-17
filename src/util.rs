@@ -241,3 +241,44 @@ mod parse_tests {
         }
     }
 }
+
+/// Extensions of files that a shell or script host runs directly.
+const SCRIPT_EXTENSIONS: [&str; 12] = [
+    "sh", "bash", "zsh", "ksh", "dash", "fish", "command", "ps1", "psm1", "bat", "cmd", "nu",
+];
+
+/// A file name that a shell runs as a script.
+pub fn is_script_name(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && SCRIPT_EXTENSIONS
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e))
+    })
+}
+
+/// Source files that an interpreter runs when named on its command line
+/// (`python a.py`). Only used to remember what the agent wrote: their content
+/// is not judged as a shell script.
+const RUN_BY_INTERPRETER: [&str; 13] = [
+    "py", "pyw", "js", "mjs", "cjs", "ts", "mts", "rb", "pl", "php", "lua", "tcl", "awk",
+];
+
+/// A file the agent wrote that a later line could run: a script, a source
+/// file an interpreter runs, or a file with no extension (`sh c`).
+pub fn may_be_run(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    is_script_name(path)
+        || match name.rsplit_once('.') {
+            None | Some(("", _)) => !name.is_empty(),
+            Some((_, ext)) => RUN_BY_INTERPRETER
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e)),
+        }
+}
+
+/// A script: named like one, or starting with `#!`.
+pub fn is_script(path: &str, content: &[String]) -> bool {
+    is_script_name(path) || content.iter().any(|c| c.trim_start().starts_with("#!"))
+}

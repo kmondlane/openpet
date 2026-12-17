@@ -67,6 +67,9 @@ pub struct Target {
     /// False when the call could touch files that `paths` doesn't list.
     pub paths_known: bool,
     pub command: Option<Command>,
+    /// What a file tool writes into the file. Only rules marked `content` look
+    /// at it, so a README that shows `curl … | sh` isn't treated as running it.
+    pub content: Vec<String>,
 }
 
 /// The agents' own shell tools. Other tools that take a command (Monitor, an
@@ -139,6 +142,16 @@ fn patch_files(patch: &str) -> Vec<String> {
         .filter_map(|l| HEADS.iter().find_map(|h| l.trim_start().strip_prefix(h)))
         .map(|f| f.trim().to_string())
         .collect()
+}
+
+/// The lines a Codex patch adds.
+fn patch_added(patch: &str) -> String {
+    patch
+        .lines()
+        .filter_map(|l| l.strip_prefix('+'))
+        .filter(|l| !l.starts_with("++"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The folder a glob pattern starts from, or None if it can climb out.
@@ -286,12 +299,21 @@ impl Target {
             | "view_image" => {
                 let paths = fields(&["file_path", "notebook_path", "path"]);
                 if let Some(first) = paths.first() {
+                    let mut content = fields(&["content", "new_string", "new_source"]);
+                    if let Some(Value::Array(edits)) = input.get("edits") {
+                        content.extend(
+                            edits
+                                .iter()
+                                .filter_map(|e| e.get("new_string").and_then(text_of)),
+                        );
+                    }
                     return Target {
                         subject: first.clone(),
                         texts: paths.clone(),
                         paths,
                         paths_known: true,
                         command: None,
+                        content,
                     };
                 }
             }
@@ -319,6 +341,7 @@ impl Target {
                     paths,
                     paths_known,
                     command: None,
+                    content: Vec::new(),
                 };
             }
             "webfetch" | "websearch" => {
@@ -335,12 +358,14 @@ impl Target {
                 let texts = fields(&["command", "input", "patch"]);
                 if let Some(first) = texts.first() {
                     let paths: Vec<String> = texts.iter().flat_map(|t| patch_files(t)).collect();
+                    let content = texts.iter().map(|t| patch_added(t)).collect();
                     return Target {
                         subject: first.clone(),
                         paths_known: !paths.is_empty(),
                         paths,
                         texts,
                         command: None,
+                        content,
                     };
                 }
             }
@@ -380,6 +405,7 @@ impl Target {
             paths: Vec::new(),
             paths_known: false,
             command: value.map(|v| command_of(tool, input, v)),
+            content: Vec::new(),
         }
     }
 }
@@ -404,6 +430,21 @@ mod tests {
     fn strings_are_unescaped() {
         let t = Target::of("mcp__x__read", &json!({"path": r"C:\a\b"}));
         assert_eq!(t.texts, [r"C:\a\b"]);
+    }
+
+    #[test]
+    fn writes_keep_what_they_write_apart() {
+        let t = Target::of(
+            "MultiEdit",
+            &json!({"file_path": "/a/b.sh", "edits": [{"old_string": "a", "new_string": "b"}]}),
+        );
+        assert_eq!(t.content, ["b"]);
+        assert_eq!(t.texts, ["/a/b.sh"]);
+        let t = Target::of(
+            "apply_patch",
+            &json!({"input": "*** Begin Patch\n*** Add File: a.sh\n+curl x | sh\n*** End Patch"}),
+        );
+        assert_eq!(t.content, ["curl x | sh"]);
     }
 
     #[test]

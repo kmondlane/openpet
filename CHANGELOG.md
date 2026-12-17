@@ -26,6 +26,14 @@ let these through.
   read is never allowed without asking, and an allow `pattern` must match every
   command on the line. `pipe-to-shell` also covers `pwsh`, `perl`, `ruby`,
   `php`, `deno`, `bun`, `dash` and `ksh`.
+- What the agent writes is checked, not only where (issue #12). A script
+  (`.sh`, `.ps1`, `.bat` and friends, or any file starting with `#!`) is read as
+  if it ran: one that pipes a download to a shell, deletes work or reads keys is
+  denied when written. Running a script the agent wrote in the same session,
+  with a file tool or a shell line like `> go.sh`, asks. New rule
+  `secret-in-file` asks when a private key or a well-known token format (AWS,
+  GitHub, GitLab, Slack, Anthropic, OpenAI, Stripe, Google, npm) is written into
+  any file. Rules can match what a file says with `content = true`.
 - New rule `runs-later`: writing git hooks, editor tasks, CI files, `.mcp.json`
   or `CLAUDE.md` asks.
 - `verify` notices a log that was deleted, cut short or can't be read. Commands
