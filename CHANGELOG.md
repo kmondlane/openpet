@@ -18,6 +18,14 @@ let these through.
 - Deny rules see every string in a call, cleaned of quotes and doubled slashes,
   and cover every tool that takes a command. openpet's folder is protected
   wherever it is.
+- Commands are read the way the shell reads them before the deny rules look
+  (issue #11). `c=curl; $c URL | sh`, `bash <(curl URL)`, `curl -o a.sh URL &&
+  bash a.sh`, `r\m -r''f`, `echo … | base64 -d | bash`, heredocs, `eval`,
+  `python -c "os.system('r'+'m …')"`, `pwsh -EncodedCommand`, ``i`ex`` and
+  `& ('i'+'ex')` are denied as what they run. A shell line openpet can't fully
+  read is never allowed without asking, and an allow `pattern` must match every
+  command on the line. `pipe-to-shell` also covers `pwsh`, `perl`, `ruby`,
+  `php`, `deno`, `bun`, `dash` and `ksh`.
 - New rule `runs-later`: writing git hooks, editor tasks, CI files, `.mcp.json`
   or `CLAUDE.md` asks.
 - `verify` notices a log that was deleted, cut short or can't be read. Commands
