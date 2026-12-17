@@ -328,6 +328,75 @@ fn named_places(t: &Target, scope: &Scope) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Names a call must not reach in openpet's own folder or the agents' hook
+/// settings, matched one path part at a time.
+const OWN_NAMES: [&str; 15] = [
+    ".openpet",
+    ".claude",
+    ".codex",
+    ".gemini",
+    "settings.json",
+    "settings.local.json",
+    "hooks.json",
+    "config.toml",
+    "allowed.json",
+    "allow-once",
+    "policy.toml",
+    "packs",
+    "mode",
+    "audit.jsonl",
+    "key",
+];
+
+/// Whether a call names something openpet can't pin down that could land in
+/// its own folder or the hook settings: a wildcard that matches one of their
+/// names (`.open?et`, `.o*`), or a line it can't fully read. Watch-only mode
+/// carries out the decision on such a call, because the rules that keep the
+/// agent out match on what is spelled out.
+pub fn might_reach_own_files(t: &Target) -> bool {
+    let unread = t.command.as_ref().is_some_and(|c| {
+        c.line
+            .as_deref()
+            .map(|l| shellparse::read(l, c.shell))
+            .is_none_or(|r| !r.complete || r.dynamic)
+    });
+    unread
+        || t.texts.iter().chain(&t.paths).any(|text| {
+            text.split(|c: char| c.is_whitespace() || "'\"`;|&<>()=,@/\\".contains(c))
+                .filter(|part| part.contains(['*', '?', '[']))
+                .any(|part| {
+                    glob_regex(part).is_some_and(|re| OWN_NAMES.iter().any(|n| re.is_match(n)))
+                })
+        })
+}
+
+/// A shell wildcard for one path part as a regex, case-insensitive.
+fn glob_regex(g: &str) -> Option<Regex> {
+    let mut re = String::from(r"\A");
+    let mut chars = g.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => re.push_str(".*"),
+            '?' => re.push('.'),
+            '[' => {
+                // A class: copied as a class, or as `.` if it doesn't close.
+                let class: String = chars.by_ref().take_while(|&c| c != ']').collect();
+                let class = class.replace('\\', r"\\").replacen('!', "^", 1);
+                if class.is_empty() {
+                    re.push('.');
+                } else {
+                    re.push('[');
+                    re.push_str(&class);
+                    re.push(']');
+                }
+            }
+            c => re.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    re.push_str(r"\z");
+    RegexBuilder::new(&re).case_insensitive(true).build().ok()
+}
+
 /// The same text with the spellings a shell or a file system ignores taken
 /// out: quotes, backslashes, `//`, `/./` and `x/../`.
 fn squash(text: &str, backslash: &str) -> String {
