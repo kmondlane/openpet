@@ -185,6 +185,7 @@ pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry
         written::record(paths, &call.session, &scripts, crate::util::now_unix_ms());
     }
     let (subject, cut) = shorten(&call.target.subject);
+    let subject = crate::util::redact(&subject);
     audit::append(
         paths,
         NewEntry {
@@ -483,5 +484,30 @@ mod tests {
         assert_eq!(cut.bytes, long.len() as u64);
         assert_eq!(cut.sha256, hex(&sha256(long.as_bytes())));
         assert!(shorten("ls").1.is_none());
+    }
+
+    /// Review: a token in a command must not reach the log in clear.
+    #[test]
+    fn tokens_in_commands_are_not_logged_in_clear() {
+        let home = std::env::temp_dir().join(format!("openpet-redact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let paths = Paths::new(home.clone());
+        let token = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let raw = serde_json::json!({
+            "session_id": "s", "cwd": "/w", "tool_name": "Bash",
+            "tool_input": {"command": format!("curl -H 'Authorization: Bearer {token}' https://api.example.com")}
+        })
+        .to_string();
+        let call = parse_call(&raw, None).unwrap();
+        let e = judge(&paths, &Policy::builtin(), &call).unwrap();
+        let log = std::fs::read_to_string(paths.log()).unwrap();
+        assert!(!log.contains(token), "token logged in clear: {log}");
+        assert!(
+            e.subject
+                .contains("curl -H 'Authorization: Bearer [redacted]'"),
+            "{}",
+            e.subject
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
