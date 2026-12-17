@@ -60,6 +60,8 @@ pub fn mood(last: Option<&Entry>, age_secs: f64, tampered: bool) -> Mood {
         return Mood::Content;
     }
     match e.decision {
+        // Only watched: it noticed, it didn't stop anything.
+        _ if !e.enforced && e.decision != Decision::Allow => Mood::Curious,
         Decision::Deny => Mood::Spiky,
         Decision::Ask => Mood::Curious,
         Decision::Allow => Mood::Busy,

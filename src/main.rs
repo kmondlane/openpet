@@ -7,6 +7,7 @@ mod doctor;
 mod guard;
 mod install;
 mod lens;
+mod mode;
 mod packs;
 mod paths;
 mod pet;
@@ -58,6 +59,9 @@ USAGE
   openpet hooks [claude|codex]
                              Print the hook settings as JSON
   openpet policy             Print the built-in policy
+  openpet mode [guard | watch-only]
+                             Watch-only logs what openpet would decide and
+                             blocks nothing (it still guards its own files)
   openpet explain [--tool T] [--cwd DIR] [--input JSON] [--json] CMD
                              Which rules match a call, which one wins and why
   openpet allow once|always [--tool T] CMD
@@ -158,12 +162,13 @@ fn session_of(raw: &str) -> Option<String> {
 }
 
 fn count(entries: &[&audit::Entry]) -> audit::Counts {
-    let mut c = audit::Counts {
-        allow: 0,
-        ask: 0,
-        deny: 0,
-    };
+    let mut c = audit::Counts::default();
     for e in entries {
+        // Let through while watching: it went ahead, so it counts as ok here.
+        if e.watched() {
+            c.allow += 1;
+            continue;
+        }
         match e.decision {
             audit::Decision::Allow => c.allow += 1,
             audit::Decision::Ask => c.ask += 1,
@@ -222,10 +227,26 @@ fn statusline(paths: &Paths) -> i32 {
     } else {
         "✓".to_string()
     };
-    let summary = format!(
+    let watched = mine.iter().filter(|e| e.watched()).count();
+    let mut summary = format!(
         "{chain} · {} ok · {} asked · {} blocked",
         counts.allow, counts.ask, counts.deny
     );
+    if mode::watching(paths) || watched > 0 {
+        let would_deny = mine
+            .iter()
+            .filter(|e| e.watched() && e.decision == audit::Decision::Deny)
+            .count();
+        summary = format!(
+            "{}{summary} · {} would ask · {would_deny} would block",
+            if mode::watching(paths) {
+                "◉ watch-only · "
+            } else {
+                ""
+            },
+            watched - would_deny
+        );
+    }
     let soul = companion::load_or_hatch(paths);
     let bones = companion::bones(&soul.seed);
     let tamper = r
@@ -483,8 +504,13 @@ fn main() {
                     0
                 }
                 _ => {
+                    let watched = if r.counts.watched > 0 {
+                        format!(", {} only watched", r.counts.watched)
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "✓ Intact. {} entries ({} allowed, {} asked, {} blocked). Head {}.",
+                        "✓ Intact. {} entries ({} allowed, {} asked, {} blocked{watched}). Head {}.",
                         r.good,
                         r.counts.allow,
                         r.counts.ask,
@@ -535,6 +561,7 @@ fn main() {
             0
         }
         "packs" => packs::run(&paths, &args.rest),
+        "mode" => mode::run(&paths, &args.rest),
         "explain" | "allow" => match guard::load_policy(&paths) {
             Ok(p) if args.cmd == "explain" => allow::explain(&paths, &p, &args.rest),
             Ok(p) => allow::run(&paths, &p, &args.rest),

@@ -137,6 +137,16 @@ fn decision_style(d: Decision) -> Style {
     }
 }
 
+fn entry_style(e: &crate::audit::Entry) -> Style {
+    if e.watched() {
+        decision_style(e.decision)
+            .remove_modifier(Modifier::BOLD)
+            .add_modifier(Modifier::ITALIC)
+    } else {
+        decision_style(e.decision)
+    }
+}
+
 fn mood_color(m: Mood) -> Color {
     match m {
         Mood::Sleepy => Color::DarkGray,
@@ -202,6 +212,14 @@ fn draw(f: &mut Frame, app: &mut App) {
             Span::styled(
                 format!("{} blocked", r.counts.deny),
                 decision_style(Decision::Deny),
+            ),
+            Span::styled(
+                if r.counts.watched > 0 {
+                    format!(" · {} only watched", r.counts.watched)
+                } else {
+                    String::new()
+                },
+                Style::new().fg(Color::DarkGray),
             ),
         ])),
         top,
@@ -369,9 +387,14 @@ fn draw_feed(f: &mut Frame, app: &mut App, area: Rect) {
                 Cell::from(clock(&e.ts).to_string()),
                 Cell::from(one_line(&e.agent, 6)),
                 Cell::from(one_line(&e.tool, 10)),
+                // `~DENY`: would have been blocked, but only watched.
                 Cell::from(Span::styled(
-                    e.decision.as_str().to_uppercase(),
-                    decision_style(e.decision),
+                    if e.watched() {
+                        format!("~{}", e.decision.as_str().to_uppercase())
+                    } else {
+                        e.decision.as_str().to_uppercase()
+                    },
+                    entry_style(e),
                 )),
                 Cell::from(one_line(&e.subject, 80)),
             ])
@@ -418,10 +441,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
         None => vec![Line::raw("")],
         Some(e) => vec![
             Line::from(vec![
-                Span::styled(
-                    e.decision.as_str().to_uppercase(),
-                    decision_style(e.decision),
-                ),
+                Span::styled(e.label().to_uppercase(), entry_style(e)),
                 Span::raw(format!(
                     " by rule {} · {} · session {}",
                     e.rule,

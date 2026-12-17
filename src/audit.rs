@@ -62,6 +62,10 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut: Option<Cut>,
     pub decision: Decision,
+    /// False in watch-only mode: the decision was logged but the call went
+    /// through. Left out when true, so older entries still match their MAC.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub enforced: bool,
     pub rule: String,
     pub reason: String,
     pub prev: String,
@@ -77,8 +81,34 @@ pub struct NewEntry {
     pub subject: String,
     pub cut: Option<Cut>,
     pub decision: Decision,
+    pub enforced: bool,
     pub rule: String,
     pub reason: String,
+}
+
+impl Entry {
+    /// True when the call was let through though the policy would have asked
+    /// or blocked (watch-only mode).
+    pub fn watched(&self) -> bool {
+        !self.enforced && self.decision != Decision::Allow
+    }
+
+    /// `deny`, or `would-deny` when it was only watched.
+    pub fn label(&self) -> String {
+        if self.watched() {
+            format!("would-{}", self.decision.as_str())
+        } else {
+            self.decision.as_str().into()
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(b: &bool) -> bool {
+    *b
 }
 
 fn mac_of(key: &[u8], e: &Entry) -> String {
@@ -306,6 +336,7 @@ pub fn append(paths: &Paths, new: NewEntry) -> std::io::Result<Entry> {
         subject: new.subject,
         cut: new.cut,
         decision: new.decision,
+        enforced: new.enforced,
         rule: new.rule,
         reason: new.reason,
         prev,
@@ -334,6 +365,9 @@ pub struct Counts {
     pub allow: u64,
     pub ask: u64,
     pub deny: u64,
+    /// Let through while watching, though the policy would have asked or
+    /// blocked. Not counted in `ask` or `deny`.
+    pub watched: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -485,6 +519,7 @@ fn check(paths: &Paths, bytes: u64) -> Report {
             }
         }
         match e.decision {
+            _ if e.watched() => r.counts.watched += 1,
             Decision::Allow => r.counts.allow += 1,
             Decision::Ask => r.counts.ask += 1,
             Decision::Deny => r.counts.deny += 1,
@@ -537,11 +572,48 @@ mod tests {
                 subject: format!("{tool} subject"),
                 cut: None,
                 decision: d,
+                enforced: true,
                 rule: "r".into(),
                 reason: "why".into(),
             },
         )
         .unwrap()
+    }
+
+    /// Issue #16: an enforced entry serializes exactly as before, so logs
+    /// written by older versions still verify, and a watched one is signed
+    /// with its flag so it can't be passed off as enforced.
+    #[test]
+    fn watched_entries_are_signed_and_old_ones_still_verify() {
+        let p = tmp("watched");
+        let e = add(&p, "Bash", Decision::Deny);
+        let line = serde_json::to_string(&e).unwrap();
+        assert!(!line.contains("enforced"), "{line}");
+        let w = append(
+            &p,
+            NewEntry {
+                agent: "claude".into(),
+                session: "s1".into(),
+                cwd: "/w".into(),
+                tool: "Bash".into(),
+                subject: "rm -rf /".into(),
+                cut: None,
+                decision: Decision::Deny,
+                enforced: false,
+                rule: "destroy".into(),
+                reason: "why".into(),
+            },
+        )
+        .unwrap();
+        assert!(w.watched());
+        let r = verify(&p);
+        assert!(r.intact(), "{:?}", r.broken);
+        assert_eq!((r.counts.deny, r.counts.watched), (1, 1));
+        // Flipping the flag on a watched line breaks the chain.
+        let log = fs::read_to_string(p.log()).unwrap();
+        fs::write(p.log(), log.replace(r#","enforced":false"#, "")).unwrap();
+        assert!(!verify(&p).intact());
+        let _ = fs::remove_dir_all(&p.home);
     }
 
     #[test]
@@ -559,7 +631,8 @@ mod tests {
             Counts {
                 allow: 1,
                 ask: 1,
-                deny: 1
+                deny: 1,
+                watched: 0,
             }
         );
     }
@@ -614,6 +687,7 @@ mod tests {
             subject: "harmless".into(),
             cut: None,
             decision: Decision::Allow,
+            enforced: true,
             rule: "r".into(),
             reason: "why".into(),
             prev: head,
@@ -640,6 +714,7 @@ mod tests {
                 subject: "s".into(),
                 cut: None,
                 decision: Decision::Allow,
+                enforced: true,
                 rule: "r".into(),
                 reason: "r".into(),
             },

@@ -416,6 +416,7 @@ mod tests {
             subject: String::new(),
             cut: None,
             decision: audit::Decision::Allow,
+            enforced: true,
             rule: "x".into(),
             reason: String::new(),
             prev: String::new(),

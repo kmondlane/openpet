@@ -95,6 +95,14 @@ every way the promise could break.
   openpet's folder, which the agent can't touch, and the agent can't run
   `openpet allow`.
 
+- **Watch-only blocks almost nothing.** While `openpet mode watch-only` is on,
+  only calls that touch openpet itself are blocked, along with any call whose
+  line openpet can't read in full or that names a wildcard which could match
+  openpet's or the agents' hook files; everything else is logged
+  as what would have happened and goes ahead. The mode is a file in openpet's
+  folder, which the agent can't write, and the agent can't run `openpet mode`.
+  The status line shows "◉ watch-only" while it lasts.
+
 - **Tests and builds run code the agent wrote.** A script the agent writes is
   read for what it runs and asks before it runs, and a key written into any
   file asks. But source code isn't scripts: `cargo test` or `npm run build`

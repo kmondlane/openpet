@@ -184,6 +184,7 @@ approval flow (it is still logged). Deny is enforced.
 | `openpet policy` | Print the built-in policy |
 | `openpet explain [--tool T] [--json] "COMMAND"` | Which rules match a call, which one wins and why |
 | `openpet allow once\|always [--tool T] "COMMAND"` | Let a call that asks through, once (within 10 minutes) or every time. A deny stays a deny. `allow list` and `allow remove N` manage the always list |
+| `openpet mode [guard\|watch-only]` | Watch-only logs what openpet would decide and blocks nothing, except calls that touch openpet itself or that it can't read well enough to rule that out. `guard` turns blocking back on |
 | `openpet packs [list\|show NAME\|enable NAME\|disable NAME]` | Opt-in rules for databases, git, cloud and containers, added after the policy's own |
 | `openpet replay [--calls FILE] [--days N] [--policy FILE] [--packs A,B] [--examples]` | Score a policy on the tool calls your Claude Code and Codex sessions really made (last 30 days by default) before you switch it on. Shows how many calls it would allow, ask about or block, and which rules decided. Reads only: nothing runs and nothing is logged. `--examples` prints one call per rule, so keep that output to yourself |
 
@@ -205,6 +206,22 @@ really inside the workspace (links are followed) and a short list of exact
 commands such as `git status` and `cargo test`. A command that chains, redirects,
 uses a wildcard or has an option that isn't listed asks you instead. Run
 `openpet replay` to see what that means for your own sessions.
+
+### Watch before you block
+
+`openpet replay` scores a policy on what your agents did. To see it on what they
+do next, without anything being stopped:
+
+```sh
+openpet mode watch-only
+```
+
+Every call is still logged and signed, with what openpet would have decided.
+The feed shows `~DENY` and `~ASK` for calls it let through while watching, the
+status line counts them ("3 would ask · 1 would block"), and `openpet verify`
+lists them apart from what was really blocked. Calls that touch openpet's own
+folder, hooks or commands are still blocked, so the agent can't switch the mode
+back or forth. `openpet mode guard` turns blocking back on.
 
 ### Rule packs
 
