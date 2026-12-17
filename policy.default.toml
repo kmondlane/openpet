@@ -46,7 +46,9 @@
 #
 # `mcp` picks MCP tools (`mcp__server__tool`) by server and tool, in place of
 # `tools`: `mcp = { server = "github", tools = ["get_*", "list_*"] }`. Names
-# take `*` and `?`; leave `tools` out for every tool on the server. `fields`
+# take `*` and `?`; leave `tools` out for every tool on the server. An ask or
+# deny for `github` also covers a plugin's `plugin_<name>_github`; an allow
+# has to name it as the tool does, such as `plugin_*_github`. `fields`
 # also needs input fields to match whole regexes:
 # `mcp = { server = "github", tools = ["create_issue"], fields = { owner = "kmondlane" } }`.
 # Without `patterns`, the rule covers every such call. Deny and ask rules
