@@ -59,6 +59,12 @@ let these through.
   never a deny, and an always-allow doesn't cover a script the agent wrote or a
   line openpet can't fully read. The log records these as `allow-once` and
   `allow-always`. The agent can't run `openpet allow`.
+- `openpet mode watch-only` logs every call with what openpet would decide,
+  signed like the rest, and blocks nothing (issue #16). The feed, pet, status
+  line and `verify` show these as would-ask and would-block. The rules that keep
+  the agent out of openpet's folder, hooks and commands are still enforced, so
+  the agent can't run `openpet mode`. `openpet mode guard` switches back.
+  Entries from before keep verifying.
 - New rule `runs-later`: writing git hooks, editor tasks, CI files, `.mcp.json`
   or `CLAUDE.md` asks.
 - `verify` notices a log that was deleted, cut short or can't be read. Commands

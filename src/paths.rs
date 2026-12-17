@@ -54,6 +54,10 @@ impl Paths {
     pub fn seen(&self) -> PathBuf {
         self.home.join("seen.json")
     }
+    /// Present (holding `watch-only`) while the guard only watches.
+    pub fn mode(&self) -> PathBuf {
+        self.home.join("mode")
+    }
     /// The rule packs turned on, one name a line.
     pub fn packs(&self) -> PathBuf {
         self.home.join("packs")

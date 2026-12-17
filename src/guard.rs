@@ -8,6 +8,7 @@
 use crate::allow;
 use crate::audit::{self, Cut, Decision, NewEntry};
 use crate::call::{Agent, Call, Target};
+use crate::mode;
 use crate::packs;
 use crate::paths::Paths;
 use crate::policy::{self, Policy, Scope};
@@ -97,7 +98,9 @@ pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry
         v,
         crate::util::now_unix_ms(),
     );
-    if v.decision != Decision::Deny {
+    // Watching: log the decision, carry out only openpet's own protection.
+    let enforced = v.decision == Decision::Allow || mode::enforced(mode::watching(paths), &v.rule);
+    if v.decision != Decision::Deny || !enforced {
         let scripts = policy::scripts_written(&call.tool, &call.target, &scope);
         written::record(paths, &call.session, &scripts, crate::util::now_unix_ms());
     }
@@ -112,6 +115,7 @@ pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry
             subject,
             cut,
             decision: v.decision,
+            enforced,
             rule: v.rule,
             reason: v.reason,
         },
@@ -122,6 +126,9 @@ pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry
 /// What to print on stdout for the agent. None means print nothing.
 pub fn hook_output(agent: Agent, e: &audit::Entry) -> Option<Value> {
     let reason = format!("openpet [{}]: {}", e.rule, e.reason);
+    if !e.enforced {
+        return None;
+    }
     match (agent, e.decision) {
         (_, Decision::Allow) => None,
         // Codex hooks can't ask; its own approval flow handles the call.
@@ -202,6 +209,7 @@ mod tests {
             subject: String::new(),
             cut: None,
             decision: Decision::Ask,
+            enforced: true,
             rule: "publish".into(),
             reason: "r".into(),
             prev: String::new(),
@@ -249,6 +257,55 @@ mod tests {
             call("s2", "Bash", json!({"command": "sh go.sh"})),
             (Decision::Ask, "agent-script".into())
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #16: watching logs the verdict, signs it, and lets the call
+    /// through, except for the rules that keep openpet itself safe.
+    #[test]
+    fn watch_only_logs_and_lets_through() {
+        let root = crate::realpath::tests::tmp("guard-watch");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let paths = Paths::new(root.join("home"));
+        let policy = Policy::builtin();
+        let call = |cmd: &str| {
+            let raw = json!({
+                "session_id": "s1", "cwd": work, "hook_event_name": "PreToolUse",
+                "tool_name": "Bash", "tool_input": {"command": cmd},
+            });
+            judge(
+                &paths,
+                &policy,
+                &parse_call(&raw.to_string(), None).unwrap(),
+            )
+            .unwrap()
+        };
+        let before = call("rm -rf /");
+        assert_eq!(before.decision, Decision::Deny);
+        assert!(before.enforced);
+        assert!(hook_output(Agent::Claude, &before).is_some());
+
+        std::fs::write(paths.mode(), "watch-only\n").unwrap();
+        let watched = call("rm -rf /");
+        assert_eq!(watched.decision, Decision::Deny);
+        assert!(!watched.enforced && watched.watched());
+        assert_eq!(watched.label(), "would-deny");
+        assert!(hook_output(Agent::Claude, &watched).is_none());
+        assert!(hook_output(Agent::Codex, &watched).is_none());
+
+        // The agent still can't switch watching off or on.
+        let flip = call("openpet mode guard");
+        assert_eq!(
+            (flip.decision, flip.rule.as_str()),
+            (Decision::Deny, "guard-setup")
+        );
+        assert!(flip.enforced);
+        assert!(hook_output(Agent::Claude, &flip).is_some());
+
+        let r = audit::verify(&paths);
+        assert!(r.intact(), "{:?}", r.broken);
+        assert_eq!((r.counts.deny, r.counts.watched), (2, 1));
         let _ = std::fs::remove_dir_all(&root);
     }
 

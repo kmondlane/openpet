@@ -401,6 +401,13 @@ pub enum Event {
         agent: String,
         reason: String,
     },
+    /// Watch-only mode let through a call the policy would have stopped.
+    Watched {
+        decision: Decision,
+        tool: String,
+        agent: String,
+        reason: String,
+    },
     Reacted(ReactKind),
 }
 
@@ -435,6 +442,12 @@ pub fn current_event(
     match (decision, react) {
         (Some((_, t)), Some(r)) if r.at > t => Some(Event::Reacted(r.kind)),
         (None, Some(r)) => Some(Event::Reacted(r.kind)),
+        (Some((e, _)), _) if e.watched() => Some(Event::Watched {
+            decision: e.decision,
+            tool: e.tool.clone(),
+            agent: e.agent.clone(),
+            reason: e.reason.clone(),
+        }),
         (Some((e, _)), _) if e.decision != Decision::Allow => Some(Event::Decision {
             decision: e.decision,
             tool: e.tool.clone(),
@@ -489,6 +502,23 @@ pub fn say(e: &Event, b: &Bones, name: &str) -> String {
             }
         }
         Event::Decision { tool, agent, .. } => format!("{agent} used {tool}."),
+        Event::Watched {
+            decision,
+            tool,
+            agent,
+            reason,
+        } => {
+            let would = if *decision == Decision::Deny {
+                "blocked"
+            } else {
+                "asked you about"
+            };
+            if snark {
+                format!("Just watching. I'd have {would} {agent}'s {tool}. {reason}")
+            } else {
+                format!("Watching only: I'd have {would} {agent}'s {tool} call. {reason}")
+            }
+        }
         Event::Reacted(ReactKind::CmdFailed) => {
             if snark {
                 "That command fell over. Bold of it.".into()
@@ -1004,6 +1034,7 @@ mod tests {
             subject: String::new(),
             cut: None,
             decision: Decision::Deny,
+            enforced: true,
             rule: "x".into(),
             reason: String::new(),
             prev: String::new(),
