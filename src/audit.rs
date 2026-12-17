@@ -131,11 +131,11 @@ pub fn load_or_create_key(paths: &Paths) -> std::io::Result<Vec<u8>> {
             return Ok(s.as_bytes().to_vec());
         }
     }
-    fs::create_dir_all(&paths.home)?;
+    make_home(paths)?;
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|e| std::io::Error::other(e.to_string()))?;
     let k = hex(&raw);
-    let mut f = OpenOptions::new().write(true).create_new(true).open(&p)?;
+    let mut f = private(OpenOptions::new().write(true).create_new(true)).open(&p)?;
     f.write_all(k.as_bytes())?;
     #[cfg(unix)]
     {
@@ -283,10 +283,35 @@ fn last_line(path: &Path) -> std::io::Result<Option<String>> {
         .map(str::to_string))
 }
 
+/// openpet's folder, made readable by you alone when openpet makes it. The
+/// log holds the commands the agent ran, and those can hold tokens.
+fn make_home(paths: &Paths) -> std::io::Result<()> {
+    if paths.home.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(&paths.home)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&paths.home, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// New files are made readable by you alone, from the start.
+fn private(o: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
 /// Append one entry. Fails if the current head can't be read, so the guard
 /// can fail closed: no record, no action.
 pub fn append(paths: &Paths, new: NewEntry) -> std::io::Result<Entry> {
-    fs::create_dir_all(&paths.home)?;
+    make_home(paths)?;
     let _lock = Lock::take(&paths.lock())?;
     let key = load_or_create_key(paths)?;
     let log = paths.log();
@@ -320,7 +345,15 @@ pub fn append(paths: &Paths, new: NewEntry) -> std::io::Result<Entry> {
     e.mac = mac_of(&key, &e);
     let mut line = serde_json::to_string(&e).expect("entry serializes");
     line.push('\n');
-    let mut f = OpenOptions::new().create(true).append(true).open(&log)?;
+    let mut f = private(OpenOptions::new().create(true).append(true)).open(&log)?;
+    // A log made by an older openpet may still be readable by others.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if f.metadata()?.permissions().mode() & 0o077 != 0 {
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
     f.write_all(line.as_bytes())?;
     f.sync_data()?;
     move_anchor(paths, &key, &e);
@@ -800,5 +833,23 @@ mod tests {
         let mut f = OpenOptions::new().append(true).open(p.log()).unwrap();
         writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
         assert_eq!(entries_for_session(&p, &sid), 41);
+    }
+
+    /// Review: the log holds commands, and commands can hold tokens.
+    #[cfg(unix)]
+    #[test]
+    fn the_log_and_key_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp("private");
+        add(&p, "Bash", Decision::Allow);
+        let mode = |f: &std::path::Path| fs::metadata(f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&p.log()), 0o600, "log");
+        assert_eq!(mode(&p.key()), 0o600, "key");
+        assert_eq!(mode(&p.home), 0o700, "home");
+        // A log left readable by an older openpet is closed up on the next entry.
+        fs::set_permissions(p.log(), fs::Permissions::from_mode(0o644)).unwrap();
+        add(&p, "Bash", Decision::Allow);
+        assert_eq!(mode(&p.log()), 0o600, "old log");
+        let _ = fs::remove_dir_all(&p.home);
     }
 }
