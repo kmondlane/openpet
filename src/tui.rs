@@ -421,7 +421,7 @@ fn draw_feed(f: &mut Frame, app: &mut App, area: Rect) {
     .block(panel("What your agent tried"));
     if empty {
         f.render_widget(
-            Paragraph::new("No tool calls yet. Hook openpet into Claude Code or Codex (`openpet hooks`), or run `openpet demo`.")
+            Paragraph::new("No tool calls yet. Run `openpet install` in a project to hook openpet into your agent, or run `openpet demo` in another terminal to see it work (watch that with `openpet watch --demo`).")
                 .wrap(Wrap { trim: false })
                 .block(panel("What your agent tried")),
             area,
