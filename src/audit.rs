@@ -111,7 +111,7 @@ fn is_yes(b: &bool) -> bool {
     *b
 }
 
-fn mac_of(key: &[u8], e: &Entry) -> String {
+pub fn mac_of(key: &[u8], e: &Entry) -> String {
     let mut body = e.clone();
     body.mac = String::new();
     let json = serde_json::to_string(&body).expect("entry serializes");
@@ -549,6 +549,34 @@ fn check(paths: &Paths, bytes: u64) -> Report {
         });
     }
     r
+}
+
+/// A log to test with, for other modules' tests.
+#[cfg(test)]
+pub mod sample {
+    use super::*;
+
+    /// `n` entries cycling allow, ask, deny; the fifth is only watched.
+    pub fn fill(p: &Paths, n: usize) {
+        for i in 0..n {
+            append(
+                p,
+                NewEntry {
+                    agent: "claude".into(),
+                    session: "s1".into(),
+                    cwd: "/w".into(),
+                    tool: "Bash".into(),
+                    subject: format!("cmd {i}"),
+                    cut: None,
+                    decision: [Decision::Allow, Decision::Ask, Decision::Deny][i % 3],
+                    enforced: i != 4,
+                    rule: format!("r{}", i % 3),
+                    reason: "why".into(),
+                },
+            )
+            .unwrap();
+        }
+    }
 }
 
 #[cfg(test)]

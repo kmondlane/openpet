@@ -4,6 +4,7 @@ mod call;
 mod companion;
 mod demo;
 mod doctor;
+mod export;
 mod guard;
 mod install;
 mod lens;
@@ -35,6 +36,10 @@ USAGE
                              records it, answers the agent
   openpet verify [--expect HEAD]
                              Check the audit chain (exit 1 if broken)
+  openpet verify --export FILE [--expect HEAD]
+                             Check an export: links always, MACs with your key
+  openpet export [--format jsonl|sarif] [--since DATE|Nd] [--out FILE]
+                             The log for other tools, with its head
   openpet demo [--fast] [--no-tamper]
                              Play a prompt-injected agent through the guard
   openpet statusline         Your pet beside Claude Code's prompt: an animated
@@ -483,6 +488,12 @@ fn main() {
             };
             guard::run(&paths, agent)
         }
+        "export" => export::run(&paths, &args.rest),
+        "verify" if value(&args.rest, "--export").is_some() => export::verify(
+            &paths,
+            &value(&args.rest, "--export").unwrap_or_default(),
+            value(&args.rest, "--expect").as_deref(),
+        ),
         "verify" => {
             let r = audit::verify(&paths);
             let expect = value(&args.rest, "--expect");

@@ -61,6 +61,11 @@ let these through.
   never a deny, and an always-allow doesn't cover a script the agent wrote or a
   line openpet can't fully read. The log records these as `allow-once` and
   `allow-always`. The agent can't run `openpet allow`.
+- `openpet export --format jsonl|sarif [--since DATE|7d] [--out FILE]` writes
+  the log for other tools, with its head and a fingerprint of the key, and
+  `openpet verify --export FILE` checks one: every MAC with the key that signed
+  it, otherwise that the entries link up to the head (issue #20, the export
+  half). A broken log isn't exported. The agent can't run `openpet export`.
 - `openpet scan [DIR]` lists what a Claude Code or Codex session started in a
   folder would load from it: hooks (flagging `SessionStart` and
   `UserPromptSubmit`, which run before the agent does anything), the status
