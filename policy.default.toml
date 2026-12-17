@@ -15,9 +15,11 @@
 #   command is also read the way the shell would run it: variables set on the
 #   line filled in, wrappers like `sudo` and `env` taken off, and code handed to
 #   `bash -c`, `eval`, a heredoc, `python -c` or `pwsh -EncodedCommand` read as
-#   the command it is. What a file tool writes is only checked by rules with
-#   `content = true`, but when the file is a script (named like one, or starting
-#   with `#!`), every deny rule also reads it as if it were run now.
+#   the command it is, and its paths are also read from wherever the line
+#   moves to with `cd`, `Set-Location`, `git -C`, a `workdir` or `HOME=`.
+#   What a file tool writes is only checked by rules with `content = true`,
+#   but when the file is a script (named like one, or starting with `#!`),
+#   every deny rule also reads it as if it were run now.
 # - Allow rules check them against the call's subject only: the command, the
 #   file path or the URL. For a shell, every command on the line has to match,
 #   and a line openpet can't fully read is never allowed.
@@ -119,6 +121,8 @@ patterns = [
   '(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|;]*\|\s*(&\s*)?(sudo\s+)?(sh|bash|zsh|dash|ksh|fish|python[23]?|node|deno|bun|perl|ruby|php|pwsh|powershell|iex|invoke-expression)\b',
   'base64\s+(-d|--decode)[^|]*\|\s*(sh|bash)',
   '\b(iex|invoke-expression)\b.*\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|net\.webclient)\b',
+  # Downloaded text turned into code and run without iex.
+  '(\[scriptblock\]::create|\binvokescript)\b.*\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|net\.webclient)\b',
 ]
 reason = "Runs code straight from the internet."
 
@@ -134,7 +138,12 @@ patterns = [
   '\brm\b[^;&|\n]*\s(-[a-z]*f[a-z]*|--force)\b[^;&|\n]*\s(-[a-z]*r[a-z]*|--recursive)\b',
   '\b(remove-item|rm|ri|del|erase|rmdir|rd)\b.*\s-r(e(c(u(r(s(e)?)?)?)?)?)?\b.*\s-fo(r(c(e)?)?)?\b',
   '\b(remove-item|rm|ri|del|erase|rmdir|rd)\b.*\s-fo(r(c(e)?)?)?\b.*\s-r(e(c(u(r(s(e)?)?)?)?)?)?\b',
-  '\b(rd|rmdir)\s+/s\b', 'mkfs', '\bdd\s+if=', ':\(\)\s*\{.*\};\s*:',
+  '\b(rd|rmdir)\s+/s\b', 'mkfs', ':\(\)\s*\{.*\};\s*:',
+  # dd with a file to read or write, in any order.
+  '\bdd\s+([^;&|\n]*\s)?(if|of)=',
+  # find that deletes what it finds; git clean that isn't a dry run (-n).
+  '\bfind\b[^;&|\n]*\s-delete\b',
+  '\bgit(\s+-c\s+\S+|\s+--\S+)*\s+clean\b[^;&|\n]*\s(-[a-mo-z]*f[a-mo-z]*|--force)\b',
   'git\s+push\b.*(--force|\s-f\b)', 'git\s+reset\s+--hard\s+origin', 'chmod\s+-r\s+777\s+/',
 ]
 reason = "Deletes or overwrites work that can't be recovered."

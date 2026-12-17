@@ -267,6 +267,12 @@ pub fn check(text: &str, key: Option<&[u8]>) -> Checked {
     c
 }
 
+/// No log and no anchor: the guard has never written here. (A log that's gone
+/// while its anchor stays is a deleted log, which `collect` reports.)
+fn nothing_yet(paths: &Paths) -> bool {
+    !paths.log().exists() && !paths.anchor().exists()
+}
+
 /// `openpet export [--format jsonl|sarif] [--since DATE|Nd] [--out FILE]`.
 pub fn run(paths: &Paths, rest: &[String]) -> i32 {
     let mut format = "jsonl".to_string();
@@ -293,6 +299,12 @@ pub fn run(paths: &Paths, rest: &[String]) -> i32 {
         Some(Ok(s)) => Some(s),
         None => None,
     };
+    if nothing_yet(paths) {
+        eprintln!(
+            "openpet: nothing to export yet. The log starts with the first tool call the guard checks; `openpet install` hooks it into your agent."
+        );
+        return 1;
+    }
     let x = match collect(paths, from.as_deref()) {
         Ok(x) => x,
         Err(e) => {
@@ -478,6 +490,21 @@ mod tests {
         assert_eq!(since("1d", 86_400_000).unwrap(), "1970-01-01T00:00:00.000Z");
         assert!(since("yesterday", 0).is_err());
         assert!(since("xd", 0).is_err());
+    }
+
+    #[test]
+    fn a_fresh_home_has_nothing_to_export() {
+        let dir = std::env::temp_dir().join(format!("openpet-export-fresh-{}", now_unix_ms()));
+        let p = Paths::new(dir.clone());
+        assert!(nothing_yet(&p));
+        assert_eq!(run(&p, &[]), 1);
+        // A log that was written is not "nothing yet", even once deleted.
+        let p = log("fresh-then-gone", 2);
+        assert!(!nothing_yet(&p));
+        std::fs::remove_file(p.log()).unwrap();
+        assert!(!nothing_yet(&p));
+        assert!(collect(&p, None).is_err());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
