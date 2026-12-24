@@ -462,42 +462,73 @@ fn ordinary(c: char) -> Result<char, Refused> {
     Ok(c)
 }
 
-/// Variables that change what a shell or a program does when they are set, if
-/// only because they may already be exported. The line may not set those.
+/// Whether the line may set a variable of this name. Many names change what a
+/// shell or a program does (`PATH`, `GLOBIGNORE`, `GIT_DIR`), and no list of
+/// them is complete. So a name in capitals has to be one of the short ones
+/// people use for their own values, and a small one none that zsh keeps.
 fn may_be_set(name: &str) -> bool {
-    const SPECIAL: [&str; 32] = [
-        "PATH", "HOME", "IFS", "ENV", "PAGER", "EDITOR", "VISUAL", "SHELL", "CDPATH", "TMPDIR",
-        "TEMP", "TMP", "PWD", "OLDPWD", "TERM", "LANG", "USER", "OPTIND", "OPTARG", "OPTERR",
-        "UID", "EUID", "PPID", "RANDOM", "SECONDS", "LINENO", "REPLY", "FPATH", "LESS", "MANPATH",
-        "PROMPT", "COLUMNS",
+    const OWN: [&str; 52] = [
+        "A", "B", "C", "D", "E", "F", "G", "I", "J", "K", "L", "M", "N", "P", "Q", "R", "S", "T",
+        "V", "W", "X", "Y", "Z", "BASE", "BIN", "BRANCH", "COMMIT", "DEST", "DIR", "DIRS", "DOC",
+        "DOCS", "FILE", "FILES", "FN", "ID", "LOG", "MSG", "NAME", "OUT", "PAT", "PR", "PROJ",
+        "REF", "REPO", "ROOT", "SHA", "SP", "SRC", "TAG", "URL", "WT",
     ];
-    // zsh ties these to the ones above, or keeps them for itself.
-    const ZSH: [&str; 16] = [
-        "path",
-        "cdpath",
-        "fpath",
-        "manpath",
-        "mailpath",
-        "module_path",
-        "prompt",
-        "status",
-        "argv",
-        "commands",
-        "functions",
+    // Tied to the ones in capitals, or set and read by the shell itself.
+    const ZSH: [&str; 40] = [
         "aliases",
+        "argv",
+        "builtins",
+        "cdpath",
+        "commands",
+        "compstate",
+        "dirstack",
+        "epochtime",
+        "errnos",
+        "fignore",
+        "fpath",
+        "functions",
+        "functrace",
+        "histchars",
+        "history",
+        "historywords",
+        "jobdirs",
+        "jobstates",
+        "jobtexts",
+        "keymaps",
+        "langinfo",
+        "mailpath",
+        "manpath",
+        "match",
+        "mbegin",
+        "mend",
+        "modules",
+        "nameddirs",
         "options",
         "parameters",
-        "signals",
+        "patchars",
+        "path",
         "pipestatus",
+        "prompt",
+        "psvar",
+        "reply",
+        "signals",
+        "status",
+        "widgets",
+        "watch",
     ];
-    let lower = !name.contains(|c: char| c.is_ascii_uppercase());
-    // `GIT_DIR`, `RUSTC_WRAPPER`: names shaped like settings.
-    let setting = !lower && name.contains('_');
-    !setting
-        && !name.starts_with("BASH")
-        && !SPECIAL.contains(&name)
-        && !ZSH.contains(&name)
-        && std::env::var_os(name).is_none()
+    let small = name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let own = if small {
+        !ZSH.contains(&name)
+            && !["dis_", "zle", "zsh", "module_", "sys", "term", "user"]
+                .iter()
+                .any(|p| name.starts_with(p))
+    } else {
+        OWN.contains(&name)
+    };
+    // One that is set already may be passed on to programs.
+    own && std::env::var_os(name).is_none()
 }
 
 /// `NAME=text`, taken apart.
@@ -591,6 +622,12 @@ impl Run<'_> {
                 let sets = first.is_some_and(|w| w.contains("+="));
                 if sets || assignment(&item.words[0]).is_some() {
                     return Err("a variable set for one command");
+                }
+                if item.words[0]
+                    .iter()
+                    .any(|p| matches!(p, Piece::Var { .. } | Piece::Wild(_)))
+                {
+                    return Err("a command named by a variable or a wildcard");
                 }
                 let words = self.fill(&item.words)?;
                 self.push(words, piped)?;
@@ -906,6 +943,14 @@ mod tests {
             "RUSTC_WRAPPER=x; cargo test",
             "PATH+=x; ls",
             "for PATH in x; do ls; done",
+            "GLOBIGNORE=x; cat docs/*",
+            "for GLOBIGNORE in x; do ls *; done",
+            "MAIL=x; ls",
+            "PS4=x; set -x; ls",
+            "histchars=x; ls",
+            "FOOBAR=x; ls",
+            "c=ls; $c",
+            "l* x",
         ]);
     }
 

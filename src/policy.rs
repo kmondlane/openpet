@@ -261,6 +261,11 @@ pub struct Scope {
     /// The workspace: that folder, the repository around it, and the folders
     /// the policy adds.
     roots: Vec<PathBuf>,
+    /// How many of them aren't added by the policy.
+    own_roots: usize,
+    /// The agent's folder was given as it really is, not through a link. If
+    /// not, `cd ..` may lead somewhere else than it seems.
+    cwd_is_real: bool,
     /// openpet's own folder.
     home: Option<PathBuf>,
     /// The files that switch the guard on.
@@ -273,10 +278,14 @@ impl Scope {
     pub fn new(paths: &Paths, cwd: &str) -> Scope {
         let here = std::env::current_dir().unwrap_or_default();
         let place = |p: PathBuf| resolve(p.to_str()?, &here);
+        let cwd_is_real = is_spelled_out(cwd, Path::new("/"));
         let cwd = resolve(cwd, Path::new("/"));
         let repo = cwd.as_deref().and_then(repository_around);
+        let roots: Vec<PathBuf> = cwd.iter().cloned().chain(repo).collect();
         Scope {
-            roots: cwd.iter().cloned().chain(repo).collect(),
+            own_roots: roots.len(),
+            roots,
+            cwd_is_real,
             cwd,
             home: place(paths.home.clone()),
             hook_files: [
@@ -312,6 +321,8 @@ impl Scope {
         Scope {
             cwd: self.cwd.clone(),
             roots,
+            own_roots: self.own_roots,
+            cwd_is_real: self.cwd_is_real,
             home: self.home.clone(),
             hook_files: self.hook_files.clone(),
             written: self.written.clone(),
@@ -330,18 +341,36 @@ impl Scope {
         })
     }
 
-    /// The part of the workspace a place is in, the smallest that fits.
+    /// The part of the workspace a place is in, the largest that fits: a file
+    /// in `.aws` is one also when the agent works in that folder. The folders
+    /// that the policy adds only count for what is in neither of the others.
     fn root_of(&self, p: &Path) -> Option<&PathBuf> {
-        self.roots
-            .iter()
-            .filter(|r| within(p, r))
-            .max_by_key(|r| r.components().count())
+        let (own, added) = self.roots.split_at(self.own_roots);
+        let largest = |roots: &'_ [PathBuf]| {
+            (0..roots.len())
+                .filter(|&i| within(p, &roots[i]))
+                .min_by_key(|&i| roots[i].components().count())
+        };
+        largest(own)
+            .map(|i| &own[i])
+            .or_else(|| largest(added).map(|i| &added[i]))
+    }
+
+    /// How many folder names are above a place's part of the workspace. Those
+    /// are the person's own choice, except that a hidden folder stays one.
+    fn above_root(&self, p: &Path) -> usize {
+        self.root_of(p).map_or(0, |r| {
+            let hidden = r
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+            r.components().count() - usize::from(hidden)
+        })
     }
 
     /// A place as a path below its part of the workspace, for rules that go by
-    /// name. What is above that is the person's own choice of folder names.
+    /// name.
     fn below_root(&self, p: &Path) -> String {
-        let skip = self.root_of(p).map_or(0, |r| r.components().count());
+        let skip = self.above_root(p);
         let parts: Vec<_> = p
             .components()
             .skip(skip)
@@ -511,7 +540,7 @@ impl Scope {
             _ => return None,
         };
         // `cd -` and PowerShell's `cd +` go to a folder seen before.
-        if is_wild(to) {
+        if is_wild(to) || to.starts_with("..") && !self.cwd_is_real {
             return None;
         }
         let to = &*slashes(to, shell);
@@ -754,12 +783,12 @@ impl Scope {
     /// Whether a place in the workspace has a name starting with a dot on the
     /// way to it from the workspace folder.
     fn is_hidden(&self, p: &Path) -> bool {
-        let Some(root) = self.root_of(p) else {
+        if self.root_of(p).is_none() {
             return true;
-        };
+        }
         // `within` folds case on Windows, so count the parts instead.
         p.components()
-            .skip(root.components().count())
+            .skip(self.above_root(p))
             .map(|c| c.as_os_str().to_string_lossy())
             .any(|c| c.starts_with('.') && c != ".github")
     }
@@ -789,10 +818,10 @@ fn holds_home(dir: &Path) -> bool {
 /// this is what keeps the rest of the project in the workspace. Not for a
 /// repository that covers the home folder.
 fn repository_around(cwd: &Path) -> Option<PathBuf> {
-    let root = cwd
-        .ancestors()
-        .find(|d| d.join(".git").symlink_metadata().is_ok())?;
-    (git_folder_is_plain(cwd) && !holds_home(root)).then(|| root.to_path_buf())
+    match repository_of(cwd) {
+        Repository::In(root) if !holds_home(&root) => Some(root),
+        _ => None,
+    }
 }
 
 /// Windows PowerShell hands a program one line of text, and doesn't mark a `"`
@@ -998,12 +1027,26 @@ fn ignore_files_show_secrets(dir: &Path) -> bool {
         })
 }
 
-/// Whether git, run in `dir`, would use an ordinary repository. git also takes
-/// a folder that only looks like the inside of one, or a `.git` file that
-/// points at one, and runs the programs its `config` names. An agent, or a
-/// cloned project, can hold such a folder without a `.git` in its name, which
-/// is what the other rules watch for.
+/// What git, run in some folder, would take for the repository.
+enum Repository {
+    /// An ordinary one, in this folder.
+    In(PathBuf),
+    None,
+    /// Something that only passes for one.
+    Odd,
+}
+
+/// Whether git, run in `dir`, would use an ordinary repository or none.
 fn git_folder_is_plain(dir: &Path) -> bool {
+    !matches!(repository_of(dir), Repository::Odd)
+}
+
+/// The repository git would use in `dir`. git also takes a folder that only
+/// looks like the inside of one, or a `.git` file that points at one, and runs
+/// the programs its `config` names. An agent, or a cloned project, can hold such
+/// a folder without a `.git` in its name, which is what the other rules watch
+/// for.
+fn repository_of(dir: &Path) -> Repository {
     // A link counts too: git reads a `HEAD` link that leads nowhere.
     let there = |p: PathBuf| p.symlink_metadata().is_ok();
     for dir in dir.ancestors() {
@@ -1016,24 +1059,29 @@ fn git_folder_is_plain(dir: &Path) -> bool {
                 && dot_git.join("objects").is_dir()
                 && dot_git.join("refs").is_dir();
             if meta.is_dir() && real {
-                return true;
+                return Repository::In(dir.to_path_buf());
             }
             if !meta.is_dir() {
                 // Worktrees and submodules: `gitdir: …/.git/worktrees/name`.
-                return meta.is_file()
+                let plain = meta.is_file()
                     && meta.len() < 4096
                     && std::fs::read_to_string(&dot_git).is_ok_and(|text| {
                         text.strip_prefix("gitdir:")
                             .and_then(|to| resolve(to.trim(), dir))
                             .is_some_and(|to| to.components().any(|c| c.as_os_str() == ".git"))
                     });
+                return if plain {
+                    Repository::In(dir.to_path_buf())
+                } else {
+                    Repository::Odd
+                };
             }
         }
         if there(dir.join("HEAD")) {
-            return false;
+            return Repository::Odd;
         }
     }
-    true
+    Repository::None
 }
 
 /// Most places a call can name and still have each one looked up.
@@ -3829,6 +3877,48 @@ mod tests {
             Decision::Ask
         );
         std::mem::forget(top);
+    }
+
+    #[test]
+    fn a_folder_that_isnt_a_repository_does_not_widen_the_workspace() {
+        let ws = Ws::new("stray", &["proj/a/x", "other/notes.txt"]);
+        std::fs::create_dir_all(ws.0.join(".git")).unwrap();
+        let other = json!({"file_path": "../../other/notes.txt", "content": ""});
+        assert_eq!(ws.from("proj/a", "Read", other.clone()), Decision::Ask);
+        assert_eq!(ws.from("proj/a", "Write", other), Decision::Ask);
+        ws.all(
+            "proj/a",
+            Decision::Ask,
+            &["cat ../../other/notes.txt", "grep -r o ../.."],
+        );
+    }
+
+    /// A hidden folder stays one when the agent works in it.
+    #[test]
+    fn working_in_a_hidden_folder_does_not_open_it() {
+        let ws = Ws::new("within", &[".aws/credentials", ".aws/config", "a.md"]).repo();
+        let lone = Ws::new("lone", &[".aws/credentials", ".aws/config"]);
+        for ws in [&ws, &lone] {
+            ws.all(
+                ".aws",
+                Decision::Ask,
+                &["cat *", "cat credentials", "grep -r . .", "rg k", "head c*"],
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_has_no_certain_parent() {
+        let ws = Ws::new("lnk", &["sub/deep/x", "README.md", "sub/README.md"]).repo();
+        std::os::unix::fs::symlink(ws.0.join("sub/deep"), ws.0.join("lnk")).unwrap();
+        ws.all(
+            "lnk",
+            Decision::Ask,
+            &["cd .. && cat README.md", "git -C .. status"],
+        );
+        ws.all("lnk", Decision::Allow, &["cat x"]);
+        ws.all("sub/deep", Decision::Allow, &["cd .. && cat README.md"]);
     }
 
     #[test]
