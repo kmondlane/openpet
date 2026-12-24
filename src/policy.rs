@@ -672,10 +672,11 @@ impl Scope {
                 // It could be the name of a commit instead.
                 return false;
             }
-            !p.is_dir()
-                || !self.is_hidden(&p)
-                    && !(words[0] == "rg" && ignore_files_show_secrets(&p))
-                    && (!tree || only_code || files::search_is_clear(&p, &skip, denied))
+            if !p.is_dir() {
+                return true;
+            }
+            let hides = self.is_hidden(&p) || words[0] == "rg" && ignore_files_show_secrets(&p);
+            !hides && (!tree || only_code || files::search_is_clear(&p, &skip, denied))
         };
         // With no file named, these work on the current folder.
         let here = |files: &[&str], fits: &dyn Fn(&str) -> bool| match files {
@@ -3798,7 +3799,7 @@ mod tests {
     #[test]
     fn the_policy_can_add_folders() {
         let ws = Ws::new("folders", &["here/a", "also/b", "also/.env", "else/c"]);
-        let judge = |folders: &str, tool: &str, input: Value| {
+        let with = |folders: &str, tool: &str, input: Value| {
             let text =
                 DEFAULT_POLICY.replacen("folders = []", &format!("folders = [{folders}]"), 1);
             let p = Policy::parse(&text).unwrap();
@@ -3807,8 +3808,8 @@ mod tests {
             p.decide(tool, &Target::of(tool, &input), &scope).decision
         };
         let also = format!("'{}'", ws.0.join("also").display());
-        let read = |f: &str, p: &str| judge(f, "Read", json!({"file_path": p}));
-        let bash = |f: &str, c: &str| judge(f, "Bash", json!({"command": c}));
+        let read = |f: &str, p: &str| with(f, "Read", json!({"file_path": p}));
+        let bash = |f: &str, c: &str| with(f, "Bash", json!({"command": c}));
         assert_eq!(read("", "../also/b"), Decision::Ask);
         assert_eq!(read(&also, "../also/b"), Decision::Allow);
         assert_eq!(bash(&also, "cd ../also && cat b"), Decision::Allow);
