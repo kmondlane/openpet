@@ -40,6 +40,10 @@ pub fn tame(w: &str) -> String {
 
 #[derive(Clone, PartialEq, Debug)]
 enum Piece {
+    /// Text as typed. Only this can be a keyword or name a variable: to bash,
+    /// `"x"=a` and `\x=a` are commands.
+    Bare(String),
+    /// Text that was quoted or escaped.
     Text(String),
     Wild(char),
     Var {
@@ -79,14 +83,22 @@ const KEYWORDS: [&str; 16] = [
 
 /// Most commands a line may come to once its loops are written out.
 const MAX_COMMANDS: usize = 300;
+/// Most steps taken to write them out, counting ones that run nothing.
+const MAX_STEPS: usize = 5000;
+/// Longest line, and longest text a variable may hold.
+const MAX_LINE: usize = 64 * 1024;
+const MAX_VALUE: usize = 4096;
 
 impl Line {
     pub fn read(line: &str) -> Result<Line, Refused> {
+        if line.len() > MAX_LINE {
+            return Err("a very long line");
+        }
         if line.contains([STAR, ONE]) {
             return Err("an unusual character");
         }
         let mut r = Reader {
-            s: line.trim().chars().collect(),
+            s: line.trim_matches([' ', '\t', '\n']).chars().collect(),
             i: 0,
         };
         r.items().map(|items| Line { items })
@@ -101,10 +113,13 @@ impl Line {
         first
             .words
             .iter()
-            .map(|w| match &w[..] {
-                [] => Some(String::new()),
-                [Piece::Text(t)] => Some(t.clone()),
-                _ => None,
+            .map(|w| {
+                w.iter()
+                    .map(|p| match p {
+                        Piece::Bare(t) | Piece::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect()
             })
             .collect()
     }
@@ -135,6 +150,7 @@ impl Line {
         let mut run = Run {
             vars: BTreeMap::new(),
             out: Vec::new(),
+            steps: 0,
             expand,
         };
         let end = run.list(&self.items, 0)?;
@@ -145,10 +161,10 @@ impl Line {
     }
 }
 
-/// An item's first word, when it is plain text.
+/// An item's first word, when it is plain text without quotes.
 fn word_of(item: &Item) -> Option<&str> {
     match &item.words.first()?[..] {
-        [Piece::Text(t)] => Some(t),
+        [Piece::Bare(t)] => Some(t),
         _ => None,
     }
 }
@@ -176,7 +192,6 @@ impl Reader {
             match c {
                 ' ' | '\t' => self.i += 1,
                 '\\' if self.at(1) == Some('\n') => self.i += 2,
-                '\r' if self.at(1) == Some('\n') => self.i += 1,
                 '#' => {
                     while self.at(0).is_some_and(|c| c != '\n') {
                         self.i += 1;
@@ -217,6 +232,10 @@ impl Reader {
                 _ => {
                     let start = self.i;
                     let w = self.word()?;
+                    if self.i == start {
+                        // Nothing taken: a lone carriage return, for one.
+                        return Err("an unusual character");
+                    }
                     // `2>` and the like: digits right before a redirection.
                     let number = self.s[start..self.i].iter().all(char::is_ascii_digit)
                         && matches!(self.at(0), Some('<' | '>'));
@@ -278,6 +297,10 @@ impl Reader {
         let text = |w: &mut Word, c: char| match w.last_mut() {
             Some(Piece::Text(t)) => t.push(c),
             _ => w.push(Piece::Text(c.to_string())),
+        };
+        let bare = |w: &mut Word, c: char| match w.last_mut() {
+            Some(Piece::Bare(t)) => t.push(c),
+            _ => w.push(Piece::Bare(c.to_string())),
         };
         let start = self.i;
         while let Some(c) = self.at(0) {
@@ -355,35 +378,35 @@ impl Reader {
                 }
                 // `[` and `]` on their own are the test command.
                 '[' if first && matches!(self.at(1), Some(' ')) => {
-                    text(&mut w, c);
+                    bare(&mut w, c);
                     self.i += 1;
                 }
                 ']' => {
-                    text(&mut w, c);
+                    bare(&mut w, c);
                     self.i += 1;
                 }
                 '[' => return Err("a [wildcard]"),
                 '{' if self.at(1) == Some('}') => {
-                    text(&mut w, '{');
-                    text(&mut w, '}');
+                    bare(&mut w, '{');
+                    bare(&mut w, '}');
                     self.i += 2;
                 }
                 '{' | '}' => return Err("{ }"),
                 '(' | ')' => return Err("( )"),
                 // `~/x` and `a=~/x` are the home folder; `HEAD~1` is a name.
                 '~' => {
-                    let after_name = matches!(w.last(), Some(Piece::Text(t))
+                    let after_name = matches!(w.last(), Some(Piece::Bare(t) | Piece::Text(t))
                         if t.ends_with(|c: char| c.is_ascii_alphanumeric()));
                     if !after_name {
                         return Err("~");
                     }
-                    text(&mut w, c);
+                    bare(&mut w, c);
                     self.i += 1;
                 }
                 // `=ls` is a lookup in zsh, `!x` a negation or history.
                 '=' | '!' | '^' if first => return Err("syntax openpet doesn't know"),
                 c if c.is_alphanumeric() || "_./:+-^%@,=!#".contains(c) => {
-                    text(&mut w, c);
+                    bare(&mut w, c);
                     self.i += 1;
                 }
                 _ => return Err("an unusual character"),
@@ -476,7 +499,7 @@ fn may_be_set(name: &str) -> bool {
 
 /// `NAME=text`, taken apart.
 fn assignment(w: &Word) -> Option<(&str, Word)> {
-    let Some(Piece::Text(t)) = w.first() else {
+    let Some(Piece::Bare(t)) = w.first() else {
         return None;
     };
     let (name, rest) = t.split_once('=')?;
@@ -501,6 +524,7 @@ struct Value {
 struct Run<'a> {
     vars: BTreeMap<String, Value>,
     out: Vec<Command>,
+    steps: usize,
     expand: &'a dyn Fn(&str) -> Result<Vec<String>, Refused>,
 }
 
@@ -516,6 +540,10 @@ impl Run<'_> {
         let mut after_or = false;
         let mut before: Option<Sep> = None;
         while let Some(item) = items.get(i) {
+            self.steps += 1;
+            if self.steps > MAX_STEPS {
+                return Err("a long loop");
+            }
             let piped = before == Some(Sep::Pipe);
             let mut next = item.next;
             let first = word_of(item);
@@ -592,9 +620,9 @@ impl Run<'_> {
         const CANT: Refused = "a loop openpet can't follow";
         let head = &items[at];
         let (name, list) = match &head.words[..] {
-            [_, name, kw, list @ ..] if matches!(&kw[..], [Piece::Text(t)] if t == "in") => {
+            [_, name, kw, list @ ..] if matches!(&kw[..], [Piece::Bare(t)] if t == "in") => {
                 match &name[..] {
-                    [Piece::Text(n)] => (n.clone(), list),
+                    [Piece::Bare(n)] => (n.clone(), list),
                     _ => return Err(CANT),
                 }
             }
@@ -619,7 +647,7 @@ impl Run<'_> {
                 item if word_of(item) == Some("for") => nest += 1,
                 // `do for x in …` starts an inner loop too.
                 item if word_of(item) == Some("do")
-                    && matches!(item.words.get(1).map(|w| &w[..]), Some([Piece::Text(t)]) if t == "for") =>
+                    && matches!(item.words.get(1).map(|w| &w[..]), Some([Piece::Bare(t)]) if t == "for") =>
                 {
                     return Err(CANT);
                 }
@@ -688,10 +716,13 @@ impl Run<'_> {
         let mut out = String::new();
         for p in w {
             match p {
-                Piece::Text(t) => out.push_str(t),
+                Piece::Bare(t) | Piece::Text(t) => out.push_str(t),
                 Piece::Wild(c) => out.push_str(&tame(&c.to_string())),
                 Piece::Var { name, .. } => out.push_str(&self.var(name)?.text),
                 Piece::Status => return Err("a variable openpet can't fill in"),
+            }
+            if out.len() > MAX_VALUE {
+                return Err("a very long variable");
             }
         }
         Ok(out)
@@ -709,7 +740,7 @@ impl Run<'_> {
             let mut text = String::new();
             for p in w {
                 match p {
-                    Piece::Text(t) => text.push_str(t),
+                    Piece::Bare(t) | Piece::Text(t) => text.push_str(t),
                     Piece::Wild(c) => text.push(*c),
                     Piece::Var { name, quoted } => {
                         let v = &self.var(name)?.text;
@@ -847,6 +878,13 @@ mod tests {
             "cat $@",
             "cat $?",
             "x=$?; cat $x",
+            // Not assignments to bash, so `$x` stays empty.
+            "'x=a'; cat $x",
+            "\"x\"=a; cat $x",
+            "\\x=a; cat $x",
+            "x\"=\"a; cat $x",
+            "for 'x' in a; do cat $x; done",
+            "for x 'in' a; do cat $x; done",
         ]);
     }
 
@@ -939,6 +977,115 @@ mod tests {
         ]);
     }
 
+    #[test]
+    fn hostile_lines_end_quickly() {
+        refused(&["ls\rx", "\r", "ls \r", "a\u{0}b"]);
+        // Doubles its text each round.
+        let grow = format!("x=a; for i in {}; do x=\"$x$x\"; done", "1 ".repeat(60));
+        assert!(run(&grow).is_err());
+        let nest = "for a in 1 2 3 4 5 6 7 8 9; do ".repeat(4) + "x=1; " + &"done; ".repeat(4);
+        assert!(run(&nest).is_err());
+        // Every mix of the characters that mean something gets an answer.
+        let parts = [
+            "a",
+            " ",
+            ";",
+            "\n",
+            "\r",
+            "|",
+            "&",
+            "<",
+            ">",
+            "$",
+            "{",
+            "}",
+            "(",
+            ")",
+            "'",
+            "\"",
+            "\\",
+            "*",
+            "?",
+            "[",
+            "]",
+            "#",
+            "=",
+            "~",
+            "!",
+            "for x in ",
+            "do ",
+            "done",
+            "`",
+            "2",
+            "x=",
+            "$x",
+        ];
+        let mut n: u64 = 1;
+        for _ in 0..20_000 {
+            let mut line = String::new();
+            for _ in 0..12 {
+                n = n
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                line.push_str(parts[(n >> 33) as usize % parts.len()]);
+            }
+            let _ = run(&line);
+        }
+    }
+
+    /// What the reader makes of a line where every command is `P`, sorted.
+    #[cfg(unix)]
+    fn shown(line: &str) -> Option<Vec<String>> {
+        let commands = Line::read(line)
+            .and_then(|l| l.commands(&|w| Ok(vec![tame(w)])))
+            .ok()?;
+        let mut out = Vec::new();
+        for c in commands {
+            if c.words[0] != "P" {
+                return None;
+            }
+            out.push(
+                c.words[1..]
+                    .iter()
+                    .map(|w| format!("<{}>", tame(w)))
+                    .collect(),
+            );
+        }
+        out.sort();
+        Some(out)
+    }
+
+    /// The words bash passes to each `P` on the line, sorted, because the two
+    /// ends of a pipe run at the same time. `None` when bash can't read it.
+    #[cfg(unix)]
+    fn in_bash(line: &str, dir: &std::path::Path) -> Option<Vec<String>> {
+        let log = dir.with_extension("log");
+        let _ = std::fs::remove_file(&log);
+        std::fs::write(&log, "").unwrap();
+        // P writes its words down, whatever its output is sent to, and works.
+        let script = format!(
+            "P() {{ local o=; for w in \"$@\"; do o=\"$o<$w>\"; done; printf '%s.\\n' \"${{o//$'\\n'/NEWLINE}}\" >> \"$LOG\"; }}\n{line}\n"
+        );
+        let run = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .env("LOG", &log)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&run.stderr).contains("syntax error")
+            || String::from_utf8_lossy(&run.stderr).contains("unexpected EOF")
+        {
+            return None;
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        let mut out: Vec<String> = text
+            .lines()
+            .map(|l| l.trim_end_matches('.').replace("NEWLINE", "\n"))
+            .collect();
+        out.sort();
+        Some(out)
+    }
+
     /// The reader against bash itself: every line it accepts gives the same
     /// words that bash passes to the commands.
     #[cfg(unix)]
@@ -961,39 +1108,76 @@ mod tests {
             "P 'two\nlines' \"tab\there\"",
         ];
         for l in lines {
-            let mine: Vec<String> = Line::read(l)
-                .unwrap()
-                .commands(&|w| Ok(vec![tame(w)]))
-                .unwrap()
-                .iter()
-                .map(|c| {
-                    c.words[1..]
-                        .iter()
-                        .map(|w| format!("<{}>", tame(w)))
-                        .collect()
-                })
-                .collect();
-            let log = dir.join("log");
-            let _ = std::fs::remove_file(&log);
-            // P writes its words down, whatever its output is sent to.
-            let script = format!(
-                "P() {{ {{ for w in \"$@\"; do printf '<%s>' \"$w\"; done; echo; echo ---; }} >> \"$LOG\"; }}\n{l}\nwait\n"
-            );
-            let ok = std::process::Command::new("bash")
-                .args(["-c", &script])
-                .env("LOG", &log)
-                .current_dir(&dir)
-                .stdout(std::process::Stdio::null())
-                .status()
-                .unwrap();
-            assert!(ok.success(), "{l:?}");
-            let theirs = std::fs::read_to_string(&log).unwrap();
-            let mut theirs: Vec<&str> = theirs.split("\n---\n").filter(|s| !s.is_empty()).collect();
-            let mut mine: Vec<&str> = mine.iter().map(String::as_str).collect();
-            // The two ends of a pipe run at the same time.
-            theirs.sort();
-            mine.sort();
-            assert_eq!(mine, theirs, "{l:?}");
+            let mine = shown(l).unwrap();
+            assert_eq!(Some(mine), in_bash(l, &dir), "{l:?}");
+        }
+        // And lines nobody thought of: made up, kept when the reader takes them.
+        let parts = [
+            "P ",
+            "P ",
+            "P ",
+            "a",
+            "b ",
+            " ",
+            "; ",
+            " && ",
+            " || ",
+            " | ",
+            "\n",
+            "'",
+            "\"",
+            "\\",
+            "$x",
+            "\"$x\"",
+            "${x}",
+            "x=",
+            "; x=b; ",
+            "x=a && ",
+            "#",
+            " # ",
+            "~",
+            "=",
+            "*",
+            "]",
+            "{}",
+            "!",
+            "\\x=a; ",
+            "'x'=b; ",
+            "'done'; ",
+            "for x in a b; do P $x",
+            "for x in c 'd e'; do P \"$x\"",
+            "; done",
+            " 2>&1",
+            " >/dev/null",
+            "\\\n",
+            "\\ ",
+            "$?",
+            ",",
+            "%",
+        ];
+        let mut n: u64 = 7;
+        let mut compared = 0;
+        while compared < 500 {
+            let mut line = String::from("P ");
+            for _ in 0..9 {
+                n = n
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                line.push_str(parts[(n >> 33) as usize % parts.len()]);
+            }
+            let Some(mine) = shown(&line) else { continue };
+            // Where bash finds a mistake, it runs nothing.
+            if let Some(theirs) = in_bash(&line, &dir) {
+                // After `||` some commands don't run, but none runs that
+                // the reader didn't show.
+                let mut left = mine.clone();
+                for t in &theirs {
+                    let at = left.iter().position(|m| m == t);
+                    left.remove(at.unwrap_or_else(|| panic!("{line:?}: {t:?} not in {mine:?}")));
+                }
+                assert!(left.is_empty() || line.contains("||"), "{line:?}: {left:?}");
+                compared += 1;
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

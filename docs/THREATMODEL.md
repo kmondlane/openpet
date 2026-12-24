@@ -135,10 +135,12 @@ every way the promise could break.
 - **rg follows a project's ignore files.** A line such as `!.env` makes it read
   a file it would skip. openpet asks when an ignore file in the searched folder
   or above it does that, but doesn't look for ones further down.
-- **An allow is checked before the call runs.** A link swapped in between isn't
-  noticed.
-- **The workspace is the folder the agent reports.** If it works in your home
-  folder, everything in there counts as the workspace.
+- **An allow is checked before the call runs.** What a wildcard stands for, and
+  the files a `grep -r` would read, are looked up then too. A link swapped in or a
+  file made in between isn't noticed.
+- **The workspace is the folder the agent reports, and the git repository around
+  it.** If it works in your home folder, everything in there counts as the
+  workspace. A repository that holds your home folder doesn't.
 - **Your own allow rules can reopen this.** A `pattern` in an allow rule must
   match every command on the line, and a line it can't fully read isn't allowed,
   but the pattern is still only a regex. Prefer `[[rule.command]]` and
