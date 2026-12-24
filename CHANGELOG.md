@@ -19,14 +19,18 @@ the new allow rules.
 - More options for `git log`, `git diff`, `grep`, `rg`, `ls`, `find` and `cargo`,
   `npm run typecheck` and `check`, `bun test`, `python -m pytest`, and
   `--version` of common tools.
-- `git add` and `mkdir` inside the workspace.
+- `git add` with files named one by one, and `mkdir`, inside the workspace.
 - The agent's own to-do list, its background commands and its questions to you.
 
 ### Now asks
 
 - `git` in a folder that only looks like the inside of a repository, or whose
   `.git` file points at one: git runs programs that its config names.
-- PowerShell paths on another drive, such as `cat env:TOKEN`, on every system.
+- `rg` in a hidden folder named on the line, such as `rg key .aws`: it reads
+  hidden files there.
+- PowerShell paths on another drive, such as `cat env:TOKEN`, on every system, and
+  PowerShell paths that leave the workspace with `\`, on Linux and macOS.
+- `%NAME%` in a line for a shell openpet doesn't know, in case it is cmd.
 
 ### Also
 

@@ -34,12 +34,14 @@
 #
 # `[[rule.command]]` (allow rules only) lists exact commands: the first words in
 # `run`, the only options accepted in `flags`, and what else may follow in `args`:
-#   "none" (the default), "text" (anything), "paths" (files in the workspace),
-#   "search" (a pattern, then files in the workspace) or "lines" (the lines sed
-#   should print, such as `1,40p`, then files in the workspace).
+#   "none" (the default), "text" (anything), "paths" (files and folders in the
+#   workspace), "files" (files there, no folders), "new" (folders to make there),
+#   "search" (a pattern, then paths) or "lines" (the lines sed should print, such
+#   as `1,40p`, then paths).
 # In `flags`, a `#` at the end stands for a number (`-#` is `head -20`) and a `*`
 # for any text (`--format=*`). `values` lists options that take the next word,
-# and what it may be: "number", "text", "path" or "pattern".
+# and what it may be: "number", "text", "path", "new", "name" (no folder in
+# it) or "pattern".
 # Several commands on one line (`;`, `&&`, `||`, `|` or a new line) match when the
 # same rule lists every one of them. The line may start with one `cd` into the
 # workspace and drop output with `2>&1` or `2>/dev/null`. In PowerShell, only
@@ -347,11 +349,11 @@ run = ["stat", "file", "du", "basename", "dirname", "realpath"]
 flags = ["-s", "-h", "-sh", "-b"]
 args = "paths"
 
-# No -r: it reads hidden files such as .env.
+# No -r and no folders: both read hidden files such as .env.
 [[rule.command]]
 run = ["diff"]
 flags = ["-u", "-q", "-w", "-b", "-B", "-i", "-U#"]
-args = "paths"
+args = "files"
 
 [[rule.command]]
 run = ["tree"]
@@ -394,7 +396,7 @@ args = "paths"
 [[rule.command]]
 run = ["mkdir"]
 flags = ["-p"]
-args = "paths"
+args = "new"
 
 # git commands match with `--no-pager` or one `-C folder` in front too. git has
 # to find an ordinary repository from there: a folder or a `.git` file that
@@ -469,11 +471,13 @@ run = ["git tag -l", "git tag --list"]
 flags = ["-n#", "--sort=*"]
 args = "text"
 
-# Marks files for the next commit. Committing and pushing still ask.
+# Marks files for the next commit, by name. `git add .` and `-A` ask: they take
+# files nobody named, such as .env, and `git diff` would then show them.
+# Committing and pushing ask too.
 [[rule.command]]
 run = ["git add"]
-flags = ["-A", "-u", "-N", "-v", "-n", "--", "--all", "--update", "--intent-to-add", "--dry-run"]
-args = "paths"
+flags = ["-v", "-n", "--", "--dry-run"]
+args = "files"
 
 # No --config, --manifest-path or --target: each can name a program to run.
 [[rule.command]]
@@ -508,10 +512,11 @@ run = [
   "bun test", "bun run test", "bun run lint", "bun run build", "bun run typecheck",
 ]
 
+# Not yarn or pnpm: a file in the project can make them run another copy.
 [[rule.command]]
 run = [
   "cargo --version", "rustc --version", "node --version", "node -v", "npm --version", "npm -v",
-  "pnpm --version", "yarn --version", "bun --version", "python --version", "python3 --version",
+  "bun --version", "python --version", "python3 --version",
   "git --version", "gh --version", "go version", "rg --version", "uv --version",
 ]
 
@@ -528,7 +533,7 @@ args = "text"
 [[rule.command]]
 run = ["Get-ChildItem"]
 flags = ["-Recurse", "-File", "-Directory", "-Name", "-Force", "-Hidden"]
-values = { "-Path" = "path", "-LiteralPath" = "path", "-Filter" = "text", "-Include" = "text", "-Exclude" = "text", "-Depth" = "number", "-ErrorAction" = "text" }
+values = { "-Path" = "path", "-LiteralPath" = "path", "-Filter" = "name", "-Include" = "name", "-Exclude" = "name", "-Depth" = "number", "-ErrorAction" = "text" }
 args = "paths"
 
 [[rule.command]]
@@ -564,5 +569,5 @@ args = "text"
 [[rule.command]]
 run = ["New-Item -ItemType Directory"]
 flags = ["-Force"]
-values = { "-Path" = "path" }
-args = "paths"
+values = { "-Path" = "new" }
+args = "new"

@@ -173,6 +173,10 @@ enum Value {
     Text,
     /// A file or folder inside the workspace.
     Path,
+    /// A folder to make inside the workspace, as for `Args::New`.
+    New,
+    /// A file name or wildcard, with no folder in it.
+    Name,
     /// The search pattern, so the other words are all files.
     Pattern,
 }
@@ -188,6 +192,12 @@ enum Args {
     Text,
     /// Files and folders inside the workspace.
     Paths,
+    /// Files inside the workspace, named one by one. Not a folder: some
+    /// commands then take every file in it, `.env` too.
+    Files,
+    /// Folders to make inside the workspace, none of them hidden: a `.git`
+    /// made by hand can change what git takes for a repository.
+    New,
     /// A search pattern, then files and folders inside the workspace.
     Search,
     /// Line numbers for sed to print (`5p`, `1,40p`), then files inside the
@@ -295,6 +305,9 @@ impl Scope {
             },
             Some(_) => return false,
         };
+        if c.shell == Shell::Unknown && has_cmd_variable(line) {
+            return false;
+        }
         let Some(steps) = chain::steps(line, c.shell) else {
             return false;
         };
@@ -351,6 +364,7 @@ impl Scope {
             _ => return None,
         };
         // `cd -` and PowerShell's `cd +` go to a folder seen before.
+        let to = &*slashes(to, shell);
         if to.starts_with(['-', '+']) || !literal(to, shell) || !is_spelled_out(to, from) {
             return None;
         }
@@ -399,8 +413,30 @@ impl Scope {
                 },
                 _ => a,
             };
-            literal(a, shell) && self.inside(a, &from)
+            // `:src/a.rs` is the staged file; other text after a `:` is a
+            // pattern that can reach the whole repository.
+            let a = match a.strip_prefix(':') {
+                Some(path) if words[0] == "git" => {
+                    if !path.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+                        return false;
+                    }
+                    path
+                }
+                _ => a,
+            };
+            literal(a, shell) && self.inside(&slashes(a, shell), &from)
         };
+        let place = |a: &str| resolve(&slashes(a, shell), &from);
+        let named_file = |a: &str| {
+            !a.contains(['*', '?', '[', ':'])
+                && file(a)
+                && place(a).is_some_and(|p| !p.is_dir() && !within(&from, &p))
+        };
+        let new_folder = |a: &str| file(a) && place(a).is_some_and(|p| !self.is_hidden(&p));
+        // A search in a folder reads all of it, and rg skips hidden folders
+        // only when they aren't the one it is given.
+        let searchable =
+            |a: &str| file(a) && place(a).is_some_and(|p| !p.is_dir() || !self.is_hidden(&p));
         // Take off the options, with the words they need after them.
         let mut args: Vec<&str> = Vec::new();
         let mut has_pattern = false;
@@ -414,6 +450,8 @@ impl Scope {
                     Value::Number => v.bytes().all(|b| b.is_ascii_digit()),
                     Value::Text => true,
                     Value::Path => file(v),
+                    Value::New => new_folder(v),
+                    Value::Name => !v.contains(['/', '\\']) && !v.contains(".."),
                     Value::Pattern => {
                         has_pattern = true;
                         true
@@ -428,24 +466,56 @@ impl Scope {
                 return false;
             }
         }
-        let files = match allowed.args {
-            Args::None => return args.is_empty(),
-            Args::Text => return true,
-            Args::Paths => &args[..],
-            Args::Search if has_pattern => &args[..],
-            Args::Search => match args.split_first() {
-                Some((_pattern, files)) => files,
-                None => return false,
-            },
-            Args::Lines => match args.split_first() {
-                Some((script, files)) if prints_lines(script) => files,
-                _ => return false,
-            },
-        };
         // With no file named, these work on the current folder.
-        let files = if files.is_empty() { &["."][..] } else { files };
-        files.iter().all(|a| file(a))
+        let here = |files: &[&str], fits: &dyn Fn(&str) -> bool| match files {
+            [] => fits("."),
+            files => files.iter().all(|a| fits(a)),
+        };
+        match allowed.args {
+            Args::None => args.is_empty(),
+            Args::Text => true,
+            Args::Paths => here(&args, &file),
+            Args::Files => !args.is_empty() && args.iter().all(|a| named_file(a)),
+            Args::New => args.iter().all(|a| new_folder(a)),
+            Args::Search if has_pattern => here(&args, &searchable),
+            Args::Search => args
+                .split_first()
+                .is_some_and(|(_pattern, files)| here(files, &searchable)),
+            Args::Lines => args
+                .split_first()
+                .is_some_and(|(script, files)| prints_lines(script) && here(files, &file)),
+        }
     }
+
+    /// Whether a place in the workspace has a name starting with a dot on the
+    /// way to it from the workspace folder.
+    fn is_hidden(&self, p: &Path) -> bool {
+        let Some(cwd) = &self.cwd else {
+            return true;
+        };
+        // `within` folds case on Windows, so count the parts instead.
+        p.components()
+            .skip(cwd.components().count())
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    }
+}
+
+/// PowerShell takes `\` for `/` on every system.
+fn slashes(a: &str, shell: Shell) -> std::borrow::Cow<'_, str> {
+    if shell == Shell::Bash {
+        a.into()
+    } else {
+        a.replace('\\', "/").into()
+    }
+}
+
+/// `%NAME%`, which cmd fills in, also inside quotes.
+fn has_cmd_variable(line: &str) -> bool {
+    let parts: Vec<&str> = line.split('%').collect();
+    parts.len() > 2
+        && parts[1..parts.len() - 1]
+            .iter()
+            .any(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()) && !name.contains(' '))
 }
 
 /// Commands that change the folder the rest of the line runs in.
@@ -585,8 +655,12 @@ fn git_folder_is_plain(dir: &Path) -> bool {
     for dir in dir.ancestors() {
         let dot_git = dir.join(".git");
         if let Ok(meta) = dot_git.symlink_metadata() {
-            // git passes over an empty `.git` and looks further, so do that.
-            if meta.is_dir() && there(dot_git.join("HEAD")) {
+            // What git itself looks for. It passes over any other `.git`
+            // folder and looks further, so do that too.
+            let real = std::fs::metadata(dot_git.join("HEAD")).is_ok_and(|m| m.is_file())
+                && dot_git.join("objects").is_dir()
+                && dot_git.join("refs").is_dir();
+            if meta.is_dir() && real {
                 return true;
             }
             if !meta.is_dir() {
@@ -2620,7 +2694,7 @@ mod tests {
                 "git status --short; git log --oneline -5; git diff --stat",
                 "git log --format='%h %s' --since='2 days ago' | head -20",
                 "git --no-pager log -3 && git -C src diff --stat",
-                "git add -A && git status",
+                "git add src/main.rs Cargo.toml && git status",
                 "git rev-parse --abbrev-ref HEAD",
                 "git show HEAD:src/main.rs | sed -n '10,40p'",
                 "cat Cargo.toml | grep -n version",
@@ -2723,6 +2797,20 @@ mod tests {
                 "git stash",
                 "git branch --list -D x",
                 "git add /etc/hosts",
+                "git add -A",
+                "git add -u",
+                "git add -N .",
+                "git add",
+                "git add .",
+                "git add :/",
+                "git add ':(top)x'",
+                "git add '*'",
+                "git diff ':(top)x'",
+                "git diff :/",
+                "mkdir -p x/.git/HEAD",
+                "mkdir .git",
+                "mkdir .git/index.lock",
+                "yarn --version",
                 "git commit -m x",
                 "cargo test --target ./evil.json",
                 "cargo build --config x",
@@ -2856,10 +2944,13 @@ mod tests {
         let file = |p: &str, text: &str| std::fs::write(ws.join(p), text).unwrap();
         let ask = |c: &str| ruling("Bash", json!({"command": c}), ws.to_str().unwrap(), "/h").0;
         dir(".git/worktrees/w");
+        dir(".git/objects");
+        dir(".git/refs");
         file(".git/HEAD", "ref: refs/heads/main\n");
         // Ordinary folders, a nested repository and a worktree.
         dir("src/deep");
-        dir("nested/.git");
+        dir("nested/.git/objects");
+        dir("nested/.git/refs");
         file("nested/.git/HEAD", "x");
         dir("tree");
         file("tree/.git", "gitdir: ../.git/worktrees/w\n");
@@ -2878,12 +2969,17 @@ mod tests {
         // The same behind an empty `.git`, which git passes over.
         dir("hollow/.git");
         file("hollow/HEAD", "x");
+        // Or behind a `.git` filled with folders by `mkdir`.
+        dir("made/.git/HEAD");
+        dir("made/.git/objects");
+        dir("made/.git/refs");
+        file("made/HEAD", "x");
         // A `.git` file that leads to one.
         dir("trap");
         file("trap/.git", "gitdir: ../bare\n");
         dir("dots");
         file("dots/.git", "gitdir: ../.git/../bare\n");
-        for f in ["bare", "bare/sub", "hollow", "trap", "dots"] {
+        for f in ["bare", "bare/sub", "hollow", "made", "trap", "dots"] {
             for c in [
                 format!("cd {f} && git status"),
                 format!("cd {f}; git status"),
@@ -2919,6 +3015,71 @@ mod tests {
             assert_eq!(v, Decision::Ask, "{c}");
         }
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Folders given to a command that reads or takes all that is in them.
+    #[test]
+    fn folders_do_not_bring_hidden_files_along() {
+        let ws = std::env::temp_dir().join(format!("openpet-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        for p in ["src", "other", ".aws", ".hid/deep"] {
+            std::fs::create_dir_all(ws.join(p)).unwrap();
+        }
+        let ask =
+            |tool: &str, c: &str| ruling(tool, json!({"command": c}), ws.to_str().unwrap(), "/h").0;
+        for c in [
+            "diff src other",
+            "diff . other",
+            "diff -u src/a .aws",
+            "git add src",
+            "rg key .aws",
+            "rg key .hid/deep",
+            "cd .aws && rg key",
+            "cd .hid/deep && rg -e key",
+            "cd .hid && rg key deep",
+        ] {
+            assert_eq!(ask("Bash", c), Decision::Ask, "{c}");
+        }
+        for c in [
+            "diff src/a other/a",
+            "git add src/a",
+            "rg key src",
+            "rg key",
+            "ls .hid",
+        ] {
+            assert_eq!(ask("Bash", c), Decision::Allow, "{c}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn backslashes_and_cmd_variables_are_read() {
+        all(
+            "PowerShell",
+            Decision::Ask,
+            &[
+                r"Get-Content ..\..\..\etc\passwd",
+                r"cat ..\notes.txt",
+                r"Set-Location src; Get-Content ..\..\notes.txt",
+                r"Set-Location ..\other; ls",
+                r"Test-Path ..\..\x",
+                r"Get-Content \\srv\share\x",
+                r"New-Item -ItemType Directory a ..\..\b",
+                r"New-Item -ItemType Directory -Force -Path x\.git\HEAD",
+                r"Get-ChildItem -Recurse -Filter ..\..\*",
+                r"Get-ChildItem -Include ../x",
+            ],
+        );
+        all(
+            "exec_command",
+            Decision::Ask,
+            &["type %USERPROFILE%/notes.txt", "ls '%USERPROFILE%'"],
+        );
+        all(
+            "exec_command",
+            Decision::Allow,
+            &["git log --oneline -5", "git log '--format=%h %s'"],
+        );
     }
 
     #[test]
