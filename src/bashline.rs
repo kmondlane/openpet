@@ -85,6 +85,8 @@ const KEYWORDS: [&str; 16] = [
 const MAX_COMMANDS: usize = 300;
 /// Most steps taken to write them out, counting ones that run nothing.
 const MAX_STEPS: usize = 5000;
+/// Most words in all of them. Each may be a file to look up.
+const MAX_WORDS: usize = 4000;
 /// Longest line, and longest text a variable may hold.
 const MAX_LINE: usize = 64 * 1024;
 const MAX_VALUE: usize = 4096;
@@ -151,6 +153,7 @@ impl Line {
             vars: BTreeMap::new(),
             out: Vec::new(),
             steps: 0,
+            words: 0,
             expand,
         };
         let end = run.list(&self.items, 0)?;
@@ -525,6 +528,7 @@ struct Run<'a> {
     vars: BTreeMap<String, Value>,
     out: Vec<Command>,
     steps: usize,
+    words: usize,
     expand: &'a dyn Fn(&str) -> Result<Vec<String>, Refused>,
 }
 
@@ -607,7 +611,8 @@ impl Run<'_> {
     }
 
     fn push(&mut self, words: Vec<String>, piped: bool) -> Result<(), Refused> {
-        if self.out.len() >= MAX_COMMANDS {
+        self.words += words.len();
+        if self.out.len() >= MAX_COMMANDS || self.words > MAX_WORDS {
             return Err("a long loop");
         }
         self.out.push(Command { words, piped });

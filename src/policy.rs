@@ -16,6 +16,7 @@ use crate::shellparse;
 use crate::shellwords::{cmdlet_words, words};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_POLICY: &str = include_str!("../policy.default.toml");
@@ -369,8 +370,12 @@ impl Scope {
                 .filter(|_| self.inside(w, cwd))
                 .ok_or("runs in a folder outside the workspace")?,
         };
+        let look = Look {
+            denied,
+            left: Cell::new(files::MAX_LOOKED_AT),
+        };
         let (commands, places) = if c.shell == Shell::Bash {
-            self.bash_commands(line, &from)?
+            self.bash_commands(line, &from, &look)?
         } else {
             self.other_commands(line, c.shell, &from)?
         };
@@ -386,13 +391,14 @@ impl Scope {
             if !cmd.piped {
                 pipe.clear();
             } else if !may_follow(&name, &pipe, c.shell) {
+                let name = crate::replay::head_of(&name);
                 return Err(format!("{name} after a | in PowerShell"));
             }
             // The first command, a `cd`, starts out from the first folder.
             let moved = [from.clone()];
             let places = if i == 0 { &moved[..] } else { &places[..] };
             for place in places {
-                self.listed(list, &cmd.words, c.shell, place, denied)?;
+                self.listed(list, &cmd.words, c.shell, place, &look)?;
             }
             pipe.push(name);
         }
@@ -405,10 +411,13 @@ impl Scope {
         &self,
         line: &str,
         from: &Path,
+        look: &Look,
     ) -> Result<(Vec<bashline::Command>, Vec<PathBuf>), String> {
         let line = bashline::Line::read(line)?;
         let mut places = vec![from.to_path_buf()];
+        let mut moved = false;
         if let Some(words) = line.first().filter(|w| is_move(w)) {
+            moved = true;
             let to = self
                 .moves_to(&words, from, Shell::Bash)
                 .ok_or("cd to a folder outside the workspace")?;
@@ -422,10 +431,14 @@ impl Scope {
             };
         }
         let expand = |w: &str| match &places[..] {
-            [place] => files::expand(w, place).ok_or("a wildcard for very many files"),
+            [place] => files::expand(w, place, &look.left).ok_or(WILD),
             _ => Err("a wildcard after a cd that may fail"),
         };
         let commands = line.commands(&expand)?;
+        // A move inside a loop, or to a folder that a wildcard names.
+        if !moved && commands.first().is_some_and(|c| is_move(&c.words)) {
+            return Err("cd to a folder openpet can't work out".into());
+        }
         Ok((commands, places))
     }
 
@@ -475,12 +488,12 @@ impl Scope {
         words: &[String],
         shell: Shell,
         from: &Path,
-        denied: Denied,
+        look: &Look,
     ) -> Result<(), String> {
         let head = crate::replay::head_of(&words.join(" "));
         let mut why = format!("not on the list: {head}");
         for a in list {
-            match self.covers_one(a, words, shell, from, denied) {
+            match self.covers_one(a, words, shell, from, look) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(e) => why = format!("{head}: {e}"),
@@ -498,6 +511,9 @@ impl Scope {
             _ => return None,
         };
         // `cd -` and PowerShell's `cd +` go to a folder seen before.
+        if is_wild(to) {
+            return None;
+        }
         let to = &*slashes(to, shell);
         if to.starts_with(['-', '+']) || !literal(to, shell) || !is_spelled_out(to, from) {
             return None;
@@ -518,7 +534,7 @@ impl Scope {
         words: &[String],
         shell: Shell,
         from: &Path,
-        denied: Denied,
+        look: &Look,
     ) -> Result<bool, String> {
         let mut words = words.to_vec();
         let mut from = from.to_path_buf();
@@ -548,24 +564,26 @@ impl Scope {
         }
         // Wildcards become the files they stand for, as bash does it. One in
         // an option (`--include=*.ts`) only matches a file of that name.
-        let mut filled: Vec<String> = Vec::new();
+        // The files come in an order that depends on the system, so none may be
+        // taken for a script, a pattern or the value of an option.
+        let mut filled: Vec<(String, bool)> = Vec::new();
         for w in rest {
             if !is_wild(w) {
-                filled.push(w.clone());
+                filled.push((w.clone(), false));
             } else if w.starts_with("--") && w.contains('=') {
-                filled.push(tame(w));
+                filled.push((tame(w), false));
             } else {
-                let found = files::expand(w, &from).ok_or("a wildcard for very many files")?;
+                let found = files::expand(w, &from, &look.left).ok_or(WILD)?;
                 if found.iter().any(|f| f.starts_with('-')) {
                     return Err("a wildcard that takes in an option".into());
                 }
-                filled.extend(found);
+                filled.extend(found.into_iter().map(|f| (f, true)));
             }
         }
         let place = |a: &str| resolve(&slashes(a, shell), &from);
         // Protected by name, also when the name came from a wildcard, a loop
         // or a variable, where the deny rules may not see it.
-        let shown = |a: &str| place(a).is_some_and(|p| denied(&self.below_root(&p)));
+        let shown = |a: &str| place(a).is_some_and(|p| (look.denied)(&self.below_root(&p)));
         let file = |a: &str| {
             // `git show HEAD:src/main.rs` reads the file from the repository.
             let a = match a.split_once(':') {
@@ -599,12 +617,14 @@ impl Scope {
         let mut flags: Vec<&str> = Vec::new();
         let mut has_pattern = false;
         let mut only_code = false;
-        let mut rest = filled.iter().map(String::as_str);
-        while let Some(w) = rest.next() {
+        let mut first_is_wild = false;
+        let mut rest = filled.iter().map(|(w, wild)| (w.as_str(), *wild));
+        while let Some((w, wild)) = rest.next() {
             if let Some(kind) = allowed.values.get(w) {
                 let v = rest
                     .next()
-                    .filter(|v| !v.starts_with('-'))
+                    .filter(|(v, wild)| !wild && !v.starts_with('-'))
+                    .map(|(v, _)| v)
                     .ok_or_else(|| format!("{} without its value", option_name(w)))?;
                 let fits = match kind {
                     Value::Number => v.bytes().all(|b| b.is_ascii_digit()),
@@ -629,6 +649,7 @@ impl Scope {
                     return Err(format!("what follows {}", option_name(w)));
                 }
             } else if !w.starts_with('-') {
+                first_is_wild |= wild && args.is_empty();
                 args.push(w);
             } else if allowed.flags.iter().any(|f| flag_fits(f, w))
                 || are_letters(&allowed.letters, w)
@@ -676,7 +697,10 @@ impl Scope {
                 return true;
             }
             let hides = self.is_hidden(&p) || words[0] == "rg" && ignore_files_show_secrets(&p);
-            !hides && (!tree || only_code || files::search_is_clear(&p, &skip, denied))
+            !hides
+                && (!tree
+                    || only_code
+                    || files::search_is_clear(&p, &skip, look.denied, &look.left))
         };
         // With no file named, these work on the current folder.
         let here = |files: &[&str], fits: &dyn Fn(&str) -> bool| match files {
@@ -684,7 +708,7 @@ impl Scope {
             files => files.iter().all(|a| fits(a)),
         };
         let script_then_files = |fits: &dyn Fn(&str) -> bool| match args.split_first() {
-            Some((script, files)) => fits(script) && here(files, &file),
+            Some((script, files)) => !first_is_wild && fits(script) && here(files, &file),
             None => false,
         };
         let (fits, what) = match allowed.args {
@@ -700,7 +724,7 @@ impl Scope {
                 "a hidden folder, or one outside the workspace",
             ),
             Args::Search => {
-                let files = if has_pattern {
+                let files = if has_pattern || first_is_wild {
                     Some(&args[..])
                 } else {
                     args.split_first().map(|(_pattern, files)| files)
@@ -743,6 +767,15 @@ impl Scope {
 
 /// Says whether a deny rule protects a file name.
 type Denied<'a> = &'a dyn Fn(&str) -> bool;
+
+/// What it takes to judge the commands of one line.
+struct Look<'a> {
+    denied: Denied<'a>,
+    /// How many more files may be looked at for this line.
+    left: Cell<usize>,
+}
+
+const WILD: &str = "** or a wildcard for very many files";
 
 /// Folders that hold what a build or an install made.
 const BUILT: [&str; 6] = ["node_modules", "target", "dist", "build", ".next", ".venv"];
@@ -3611,7 +3644,7 @@ mod tests {
                 "F=src/a.ts; head -20 $F; tail -n 5 \"$F\"",
                 "D=src && ls $D && cat \"$D/a.ts\"",
                 "cat src/*.ts | wc -l",
-                "ls *.md src/**",
+                "ls *.md src/*",
                 "wc -l README.md src/*.ts | sort -n",
                 "git log --oneline | awk '{print $1}' | head",
                 "cat README.md | sed 's/a/b/g; /^$/d' | tr a-z A-Z",
@@ -3645,6 +3678,16 @@ mod tests {
             "o=--output=x; git diff $o",
             "cat *",
             "cat id_*",
+            "cat **/id_rs*",
+            "cat src/**",
+            "cd s* && cat a.ts",
+            "for d in src; do cd $d; cat a.ts; done",
+            "for d in src src; do cd $d; done; cat ../x",
+            "git -C s* status",
+            "sed n* src/a.ts",
+            "awk s* src/a.ts",
+            "sed -e n* src/a.ts",
+            "grep i* src/a.ts",
             "cat ?d_rsa",
             "head .e*",
             "cat .en?",
@@ -3819,6 +3862,58 @@ mod tests {
         for f in ["'../also'", "'~'", "'~/'", "'/'", "'~/..'"] {
             assert_eq!(read(f, "../also/b"), Decision::Ask, "{f}");
         }
+    }
+
+    /// From the review: a wildcard names another folder or file than the one
+    /// that was looked at.
+    #[test]
+    fn a_wildcard_is_not_taken_for_a_folder_or_a_script() {
+        let ws = Ws::new(
+            "wild",
+            &[
+                "bare/HEAD",
+                "bare/config",
+                "BEGIN{print 1}",
+                "b=system(1)",
+                "a.txt",
+                "deep/x/k.pem",
+            ],
+        )
+        .repo();
+        ws.all(
+            "",
+            Decision::Ask,
+            &[
+                "git -C b* status",
+                "git -C ba?e log",
+                "cd b* && git status",
+                "awk b* a.txt",
+                "awk B* a.txt",
+                "sed b* a.txt",
+                "cat **/*.pem",
+                "grep KEY **/*.pem",
+                "for f in **/*.pem; do cat $f; done",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_line_cannot_keep_the_guard_busy() {
+        let many: Vec<String> = (0..400).map(|i| format!("d/f{i}")).collect();
+        let ws = Ws::new("busy", &many.iter().map(String::as_str).collect::<Vec<_>>()).repo();
+        let start = std::time::Instant::now();
+        for c in [
+            format!("echo {}", "d/* ".repeat(12_000)),
+            format!("for i in {}; do ls d/* d/* d/*; done", "1 ".repeat(290)),
+            format!(
+                "for i in {}; do ls {}; done",
+                "1 ".repeat(290),
+                "d/f1 ".repeat(5_000)
+            ),
+        ] {
+            assert_eq!(ws.from("", "Bash", json!({"command": c})), Decision::Ask);
+        }
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
 
     /// Windows PowerShell doesn't mark a quote inside a word for a program.

@@ -4,6 +4,7 @@
 use crate::bashline::{ONE, STAR, is_wild, tame};
 use crate::realpath::resolve;
 use regex::{Regex, RegexBuilder};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -12,6 +13,8 @@ use std::sync::Mutex;
 const MAX_MATCHES: usize = 500;
 /// Most entries looked at for one call. A bigger folder asks.
 const MAX_ENTRIES: usize = 8000;
+/// The same for a whole line, so that one can't keep the guard busy.
+pub const MAX_LOOKED_AT: usize = 40_000;
 
 /// Endings of files that hold source code or prose. Secrets live elsewhere.
 const CODE: [&str; 44] = [
@@ -54,10 +57,14 @@ fn pattern(part: &str) -> Option<Regex> {
 
 /// The paths a wildcard stands for when the command runs in `from`, written
 /// the way bash would write them. With no match bash leaves the word as it is.
-/// `None` when there are too many, or a folder can't be read.
-pub fn expand(word: &str, from: &Path) -> Option<Vec<String>> {
+/// `None` when there are too many, when a folder can't be read, and for `**`,
+/// which some shells read as every folder below. `left` is how many more
+/// entries may be looked at for the whole line.
+pub fn expand(word: &str, from: &Path, left: &Cell<usize>) -> Option<Vec<String>> {
+    if word.contains([STAR, STAR].iter().collect::<String>().as_str()) {
+        return None;
+    }
     let mut found: Vec<String> = vec![String::new()];
-    let mut looked_at = 0;
     let parts: Vec<&str> = word.split('/').collect();
     for (n, part) in parts.iter().enumerate() {
         let last = n + 1 == parts.len();
@@ -79,10 +86,7 @@ pub fn expand(word: &str, from: &Path) -> Option<Vec<String>> {
                 Err(_) => return None,
             };
             for e in entries {
-                looked_at += 1;
-                if looked_at > MAX_ENTRIES {
-                    return None;
-                }
+                spend(left)?;
                 let e = e.ok()?;
                 let name = e.file_name().to_str()?.to_string();
                 // `*` skips hidden files; `.*` has to say the dot.
@@ -109,6 +113,12 @@ pub fn expand(word: &str, from: &Path) -> Option<Vec<String>> {
     Some(found)
 }
 
+/// Count one more entry. `None` when the line has used up its share.
+fn spend(left: &Cell<usize>) -> Option<()> {
+    left.set(left.get().checked_sub(1)?);
+    Some(())
+}
+
 /// Folders whose files are nobody else's business, whatever their names.
 const PRIVATE: [&str; 8] = [
     ".aws", ".ssh", ".gnupg", ".kube", ".docker", ".config", ".azure", ".openpet",
@@ -120,7 +130,12 @@ pub type Skipped = Vec<String>;
 /// Whether a search through everything in `dir` stays clear of files with
 /// protected names. `denied` says which names those are, given the path below
 /// `dir`. The answer is kept for this process, for replays of many calls.
-pub fn search_is_clear(dir: &Path, skip: &[String], denied: &dyn Fn(&str) -> bool) -> bool {
+pub fn search_is_clear(
+    dir: &Path,
+    skip: &[String],
+    denied: &dyn Fn(&str) -> bool,
+    left: &Cell<usize>,
+) -> bool {
     static SEEN: Mutex<Option<HashMap<(PathBuf, Skipped), bool>>> = Mutex::new(None);
     let key = (dir.to_path_buf(), skip.to_vec());
     let known = |k| {
@@ -130,14 +145,24 @@ pub fn search_is_clear(dir: &Path, skip: &[String], denied: &dyn Fn(&str) -> boo
     if let Some(answer) = known(&key) {
         return answer;
     }
-    let answer = look_through(dir, skip, denied);
+    let had = left.get();
+    let answer = look_through(dir, skip, denied, left);
+    if !answer && left.get() == 0 && had < MAX_LOOKED_AT {
+        // Ran out because of what came before it on the line.
+        return false;
+    }
     if let Ok(mut seen) = SEEN.lock() {
         seen.get_or_insert_default().insert(key, answer);
     }
     answer
 }
 
-fn look_through(dir: &Path, skip: &[String], denied: &dyn Fn(&str) -> bool) -> bool {
+fn look_through(
+    dir: &Path,
+    skip: &[String],
+    denied: &dyn Fn(&str) -> bool,
+    left_to_look: &Cell<usize>,
+) -> bool {
     // Nothing there, nothing to read. A single file is judged by its name.
     if !dir.is_dir() {
         return true;
@@ -150,7 +175,7 @@ fn look_through(dir: &Path, skip: &[String], denied: &dyn Fn(&str) -> bool) -> b
         };
         for e in entries {
             looked_at += 1;
-            if looked_at > MAX_ENTRIES {
+            if looked_at > MAX_ENTRIES || spend(left_to_look).is_none() {
                 return false;
             }
             let Ok(e) = e else { return false };
@@ -473,9 +498,13 @@ mod tests {
                 &w.replace('*', &STAR.to_string())
                     .replace('?', &ONE.to_string()),
                 &d,
+                &Cell::new(1000),
             )
         };
         assert_eq!(ex("*.rs").unwrap(), ["a.rs", "b.rs"]);
+        assert_eq!(ex("**/mod.rs"), None);
+        let star = STAR.to_string();
+        assert_eq!(expand(&star, &d, &Cell::new(3)), None);
         assert_eq!(ex(".*.rs").unwrap(), [".c.rs"]);
         assert_eq!(ex("./?.rs").unwrap(), ["./a.rs", "./b.rs"]);
         assert_eq!(
@@ -503,13 +532,22 @@ mod tests {
         ] {
             let d = tree(n, files);
             let skip = vec!["node_modules".to_string()];
-            assert_eq!(search_is_clear(&d, &skip, &denied), want, "{n}");
+            assert_eq!(
+                search_is_clear(&d, &skip, &denied, &Cell::new(MAX_LOOKED_AT)),
+                want,
+                "{n}"
+            );
             let _ = std::fs::remove_dir_all(&d);
         }
         let many: Vec<String> = (0..MAX_ENTRIES + 1).map(|i| format!("f{i}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let d = tree("many", &many);
-        assert!(!search_is_clear(&d, &[], &denied));
+        assert!(!search_is_clear(
+            &d,
+            &[],
+            &denied,
+            &Cell::new(MAX_LOOKED_AT)
+        ));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

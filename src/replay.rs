@@ -735,6 +735,39 @@ mod tests {
     }
 
     #[test]
+    fn why_shows_nothing_of_the_call() {
+        let paths = Paths::new("/nonexistent/openpet".into());
+        let policy = Policy::builtin();
+        for (tool, c) in [
+            (
+                "PowerShell",
+                "Get-ChildItem | /home/me/zeus-secret/tool.exe zeus",
+            ),
+            ("PowerShell", r"ls | C:\zeus\tool.exe"),
+            ("Bash", "/opt/zeus/run --token=zeus"),
+            ("Bash", "git log --output=zeus"),
+            ("Bash", "grep -ezeussecret x"),
+            ("Bash", "cat /zeus/x"),
+            ("Bash", "zeus=1 zeus zeus"),
+            ("Bash", "cat $zeus"),
+            ("Bash", "cd /zeus && ls"),
+            ("Bash", "awk '{zeus|x}' zeus"),
+        ] {
+            let call = Call {
+                source: "test",
+                session: "s".into(),
+                cwd: "/w".into(),
+                tool: tool.into(),
+                target: Target::of(tool, &serde_json::json!({"command": c})),
+            };
+            let scope = Scope::new(&paths, "/w");
+            let why = why(&policy, &call, &scope).unwrap_or_default();
+            assert!(!why.is_empty(), "{c}");
+            assert!(!why.contains("zeus"), "{c}: {why}");
+        }
+    }
+
+    #[test]
     fn scores_mcp_calls_from_history() {
         let root = tmp("mcp");
         let dir = root.join("projects").join("p");
