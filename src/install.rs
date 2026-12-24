@@ -375,6 +375,20 @@ pub fn backup_path(path: &Path) -> PathBuf {
 }
 
 /// `openpet install` / `openpet uninstall`. Returns the exit code.
+/// Whether a program sits in cargo's build folder (`target/debug`,
+/// `target/x86_64-pc-windows-msvc/release`), read with either slash.
+pub fn in_build_folder(exe: &str) -> bool {
+    let parts: Vec<&str> = exe.split(['/', '\\']).collect();
+    let folders = &parts[..parts.len() - 1];
+    folders
+        .last()
+        .is_some_and(|d| ["debug", "release"].contains(d))
+        && folders.iter().rev().skip(1).take(2).any(|d| *d == "target")
+}
+
+/// What to say when the hooks point into a build folder.
+pub const BUILD_FOLDER_HELP: &str = "`cargo clean` deletes it and the next build swaps the guard. Run `cargo install --path . --locked`, then `openpet install` from the installed copy.";
+
 pub fn run(cmd: &str, rest: &[String], exe: String, home: PathBuf) -> i32 {
     let o = match parse(rest, exe, home) {
         Ok(o) => o,
@@ -383,6 +397,12 @@ pub fn run(cmd: &str, rest: &[String], exe: String, home: PathBuf) -> i32 {
             return 2;
         }
     };
+    if cmd == "install" && in_build_folder(&o.exe) {
+        eprintln!(
+            "openpet: warning: the hooks will run {}, which is in a build folder. {BUILD_FOLDER_HELP}",
+            o.exe
+        );
+    }
     let plan = if cmd == "install" {
         plan_install(&o)
     } else {
@@ -493,6 +513,27 @@ mod tests {
 
     fn read(p: &Path) -> Value {
         serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn build_folders_are_recognised() {
+        for exe in [
+            "/home/me/openpet/target/release/openpet",
+            "target/debug/openpet",
+            r"C:\code\openpet\target\release\openpet.exe",
+            r"C:\code\openpet\target\x86_64-pc-windows-msvc\release\openpet.exe",
+        ] {
+            assert!(in_build_folder(exe), "{exe}");
+        }
+        for exe in [
+            "openpet",
+            "/home/me/.cargo/bin/openpet",
+            "/opt/target/bin/openpet",
+            "/srv/release/openpet",
+            r"C:\Users\me\.cargo\bin\openpet.exe",
+        ] {
+            assert!(!in_build_folder(exe), "{exe}");
+        }
     }
 
     #[test]

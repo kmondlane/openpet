@@ -13,7 +13,7 @@ project's code as you. Use your agent's sandbox as well, and read the
 
 openpet is three things in one small Rust binary:
 
-1. **A guard.** A `PreToolUse` hook for Claude Code and Codex. Every tool call is
+1. **A guard.** A hook for Claude Code, Codex and Gemini CLI. Every tool call is
    checked against a policy (allow, ask or deny) before it runs. The guard only
    ever tightens: an allow defers to the agent's own permission rules.
 2. **A tamper-evident log.** Every call the agent *attempted*, and the decision,
@@ -228,7 +228,7 @@ Cursor and GitHub Copilot CLI aren't supported yet (issue #19).
 | `openpet allow once\|always [--tool T] "COMMAND"` | Let a call that asks through, once (within 10 minutes) or every time. A deny stays a deny. `allow list` and `allow remove N` manage the always list |
 | `openpet mode [guard\|watch-only]` | Watch-only logs what openpet would decide and blocks nothing, except calls that touch openpet itself or that it can't read well enough to rule that out. `guard` turns blocking back on |
 | `openpet packs [list\|show NAME\|enable NAME\|disable NAME]` | Opt-in rules for databases, git, cloud and containers, added after the policy's own |
-| `openpet replay [--calls FILE] [--days N] [--policy FILE] [--packs A,B] [--examples]` | Score a policy on the tool calls your Claude Code and Codex sessions really made (last 30 days by default) before you switch it on. Shows how many calls it would allow, ask about or block, and which rules decided. Reads only: nothing runs and nothing is logged. `--examples` prints one call per rule, so keep that output to yourself. `--calls FILE` takes one JSON object a line: `{"tool": "Bash", "input": {"command": "git status"}, "cwd": "/path/to/project"}` (without `cwd` there is no workspace, so even `cargo test` and reads in the project ask) |
+| `openpet replay [--calls FILE] [--days N] [--policy FILE] [--packs A,B] [--examples] [--top N]` | Score a policy on the tool calls your Claude Code and Codex sessions really made (last 30 days by default) before you switch it on. Shows how many calls it would allow, ask about or block, and which rules decided. Reads only: nothing runs and nothing is logged. `--examples` prints one call per rule, so keep that output to yourself. `--top N` counts what asked by command and tool name, without paths or arguments. `--calls FILE` takes one JSON object a line: `{"tool": "Bash", "input": {"command": "git status"}, "cwd": "/path/to/project"}` (without `cwd` there is no workspace, so even `cargo test` and reads in the project ask) |
 
 `--home DIR` uses another folder; `--demo` uses the demo folder. `openpet help CMD`
 (or `CMD --help`) shows one command; a mistyped command or option gets a
@@ -246,10 +246,14 @@ The strictest matching rule wins (deny > ask > allow), so an allow can never
 reopen what a deny closes. A broken policy file blocks every call until fixed.
 
 Without asking, the built-in policy allows reading and editing files that are
-really inside the workspace (links are followed) and a short list of exact
-commands such as `git status` and `cargo test`. A command that chains, redirects,
-uses a wildcard or has an option that isn't listed asks you instead. Run
-`openpet replay` to see what that means for your own sessions.
+really inside the workspace (links are followed) and a list of exact commands
+that read, build or test, such as `git status` and `cargo test`. A line of them
+joined with `;`, `&&` or `|` is allowed too, also after one `cd` into the
+workspace. One command that isn't listed makes the whole line ask, and so does a
+file it writes, a variable or an option that isn't listed. Committing, pushing,
+installing and reaching the network always ask. Run `openpet replay` to see what
+that means for your own sessions, and `openpet replay --top 20` for the commands
+that ask most, by name only.
 
 ### Watch before you block
 

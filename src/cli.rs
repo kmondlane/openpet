@@ -62,7 +62,7 @@ pub const COMMANDS: &[Cmd] = &[
         names: &["replay"],
         usage: &[
             "replay [--days N] [--calls FILE] [--policy FILE] [--packs A,B]",
-            "               [--examples]",
+            "               [--examples] [--top N]",
         ],
         about: "How the policy would have judged the tool calls your agents\nreally made (Claude Code and Codex logs, last 30 days). Runs\nnothing and logs nothing",
         flags: &[
@@ -71,6 +71,7 @@ pub const COMMANDS: &[Cmd] = &[
             "--policy FILE",
             "--packs A,B",
             "--examples",
+            "--top N",
         ],
         args: Args::None,
         group: Group::Start,

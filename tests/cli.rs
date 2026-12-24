@@ -193,3 +193,45 @@ fn doctor_on_a_fresh_machine_points_at_the_next_step() {
     assert!(out.contains("Run `openpet install` there"), "{out}");
     assert!(out.contains("`openpet replay`"), "{out}");
 }
+
+#[test]
+fn install_and_doctor_warn_about_a_build_folder() {
+    let d = sandbox("build-folder");
+    // Two copies of the same program: one where cargo builds, one installed.
+    let name = if cfg!(windows) {
+        "openpet.exe"
+    } else {
+        "openpet"
+    };
+    let built = d.join("target").join("release");
+    let installed = d.join("bin");
+    for dir in [&built, &installed] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_openpet"), dir.join(name)).unwrap();
+    }
+    let run = |dir: &PathBuf, args: &[&str]| {
+        let o = Command::new(dir.join(name))
+            .args(args)
+            .current_dir(&d)
+            .env("HOME", &d)
+            .env("USERPROFILE", &d)
+            .env("OPENPET_HOME", d.join(".openpet"))
+            .env("CLAUDE_CONFIG_DIR", d.join("claude"))
+            .env("CODEX_HOME", d.join(".codex"))
+            .output()
+            .expect("openpet runs");
+        let (out, err) = text(&o);
+        out + &err
+    };
+    let warns = |t: &str| t.contains("in a build folder");
+    assert!(!warns(&run(&installed, &["install", "--dry-run"])));
+    assert!(!warns(&run(&installed, &["doctor"])));
+    assert!(warns(&run(&built, &["install"])));
+    assert!(warns(&run(&built, &["doctor"])));
+    // The hooks still point at the build, whichever copy looks.
+    let seen = run(&installed, &["doctor"]);
+    assert!(seen.contains("the guard runs"), "{seen}");
+    run(&installed, &["install"]);
+    let seen = run(&installed, &["doctor"]);
+    assert!(!warns(&seen), "{seen}");
+}

@@ -236,6 +236,95 @@ pub struct Scored {
     pub by_mcp: BTreeMap<String, Tally>,
     /// rule id -> (decision, count, first subject)
     pub by_rule: BTreeMap<String, (Decision, usize, String)>,
+    /// What the asked calls were, for `--top`.
+    pub asked: Asked,
+}
+
+/// What the calls that asked were, counted by command name and shape only:
+/// no paths, arguments or text.
+#[derive(Default)]
+pub struct Asked {
+    /// Command name (with its subcommand, such as `git status`) -> asked
+    /// shell calls that ran it.
+    pub heads: BTreeMap<String, usize>,
+    /// Why a shell line couldn't be allowed as a whole -> asked shell calls.
+    pub shapes: BTreeMap<&'static str, usize>,
+    /// Tools other than the shell and MCP -> asked calls.
+    pub tools: BTreeMap<String, usize>,
+}
+
+/// Programs whose second word says what they do.
+const SUBCOMMANDS: &[&str] = &[
+    "git",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "npx",
+    "gh",
+    "docker",
+    "docker-compose",
+    "uv",
+    "pip",
+    "pip3",
+    "go",
+    "kubectl",
+    "az",
+    "gcloud",
+    "aws",
+    "openpet",
+    "rustup",
+    "winget",
+    "dotnet",
+    "bun",
+    "deno",
+    "terraform",
+    "brew",
+    "apt",
+    "apt-get",
+    "vercel",
+    "wsl",
+    "claude",
+];
+
+/// A command's name, and its subcommand for programs that have them. Only
+/// names: a word that looks like a path, value or text is never kept.
+pub fn head_of(command: &str) -> String {
+    let mut words = command.split_whitespace();
+    let Some(first) = words.next() else {
+        return "(empty)".into();
+    };
+    if first.contains('=') && !first.starts_with(['-', '/', '.']) {
+        return "(sets a variable first)".into();
+    }
+    let first = first.trim_matches(['"', '\'', '&']);
+    let name = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name).to_string();
+    let looks_like_name = |w: &str| {
+        !w.is_empty()
+            && w.len() <= 24
+            && w.starts_with(|c: char| c.is_ascii_alphabetic())
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    if !looks_like_name(&name) {
+        return if first.contains(['/', '\\']) {
+            "(runs a file by path)".into()
+        } else {
+            "(other)".into()
+        };
+    }
+    if SUBCOMMANDS.contains(&name.as_str())
+        && let Some(sub) = words.find(|w| !w.starts_with('-'))
+        && looks_like_name(sub)
+    {
+        return format!("{name} {}", sub.to_ascii_lowercase());
+    }
+    name
 }
 
 pub fn score(policy: &Policy, paths: &Paths, calls: &[Call]) -> Scored {
@@ -245,6 +334,7 @@ pub fn score(policy: &Policy, paths: &Paths, calls: &[Call]) -> Scored {
         mcp: Tally::default(),
         by_mcp: BTreeMap::new(),
         by_rule: BTreeMap::new(),
+        asked: Asked::default(),
     };
     // Scripts each session wrote so far, as the guard would remember them.
     let mut written: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
@@ -267,12 +357,81 @@ pub fn score(policy: &Policy, paths: &Paths, calls: &[Call]) -> Scored {
                 .or_default()
                 .add(v.decision);
         }
+        if v.decision == Decision::Ask {
+            s.asked.add(c);
+        }
         s.by_rule
             .entry(v.rule)
             .or_insert((v.decision, 0, c.target.subject.clone()))
             .1 += 1;
     }
     s
+}
+
+impl Asked {
+    fn add(&mut self, c: &Call) {
+        if crate::policy::mcp_parts(&c.tool).is_some() {
+            return;
+        }
+        let line = c.target.command.as_ref().and_then(|cmd| {
+            cmd.line
+                .as_deref()
+                .map(|l| crate::shellparse::read_in(l, cmd.shell, cmd.workdir.as_deref()))
+        });
+        if !is_shell(&c.tool) {
+            *self.tools.entry(c.tool.clone()).or_default() += 1;
+            return;
+        }
+        let Some(rd) = line else {
+            *self.shapes.entry("no command line").or_default() += 1;
+            return;
+        };
+        let shape = if !rd.complete || rd.dynamic {
+            "can't be fully read ($(), variables, …)"
+        } else if !rd.writes.is_empty() {
+            "writes a file (>, tee, …)"
+        } else if rd.commands.len() > 1 {
+            "several commands (;, &&, |)"
+        } else {
+            "one command"
+        };
+        *self.shapes.entry(shape).or_default() += 1;
+        let heads: std::collections::BTreeSet<String> =
+            rd.commands.iter().map(|c| head_of(c)).collect();
+        for h in heads {
+            *self.heads.entry(h).or_default() += 1;
+        }
+    }
+}
+
+fn top_lines(map: &BTreeMap<String, usize>, n: usize) -> String {
+    let mut v: Vec<_> = map.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    let mut out = String::new();
+    for (k, c) in v.iter().take(n) {
+        out.push_str(&format!("  {c:>6}  {k}\n"));
+    }
+    if v.len() > n {
+        out.push_str(&format!("  and {} more\n", v.len() - n));
+    }
+    out
+}
+
+/// `--top N`: what the asked calls were, by command name and shape only.
+pub fn top(s: &Scored, n: usize) -> String {
+    let a = &s.asked;
+    let mut out = String::from("\nWhat asked, by command name only (no paths or arguments):\n");
+    out.push_str("\nShell lines that asked, by shape:\n");
+    let shapes: BTreeMap<String, usize> =
+        a.shapes.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    out.push_str(&top_lines(&shapes, n));
+    out.push_str("\nCommands in shell lines that asked (a line counts once per command):\n");
+    out.push_str(&top_lines(&a.heads, n));
+    if !a.tools.is_empty() {
+        out.push_str("\nOther tools that asked:\n");
+        out.push_str(&top_lines(&a.tools, n));
+    }
+    out
 }
 
 /// What `openpet replay` says when it finds nothing: where it looked, what was
