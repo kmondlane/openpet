@@ -27,7 +27,7 @@ the new allow rules.
 - `git` in a folder that only looks like the inside of a repository, or whose
   `.git` file points at one: git runs programs that its config names.
 - `rg` in a hidden folder named on the line, such as `rg key .aws`: it reads
-  hidden files there.
+  hidden files there. Also `rg` where an ignore file has a line such as `!.env`.
 - PowerShell paths on another drive, such as `cat env:TOKEN`, on every system, and
   PowerShell paths that leave the workspace with `\`, on Linux and macOS.
 - `%NAME%` in a line for a shell openpet doesn't know, in case it is cmd.

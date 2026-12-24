@@ -435,8 +435,10 @@ impl Scope {
         let new_folder = |a: &str| file(a) && place(a).is_some_and(|p| !self.is_hidden(&p));
         // A search in a folder reads all of it, and rg skips hidden folders
         // only when they aren't the one it is given.
-        let searchable =
-            |a: &str| file(a) && place(a).is_some_and(|p| !p.is_dir() || !self.is_hidden(&p));
+        let searchable = |a: &str| {
+            let shows = |p: &Path| words[0] == "rg" && ignore_files_show_secrets(p);
+            file(a) && place(a).is_some_and(|p| !p.is_dir() || !(self.is_hidden(&p) || shows(&p)))
+        };
         // Take off the options, with the words they need after them.
         let mut args: Vec<&str> = Vec::new();
         let mut has_pattern = false;
@@ -515,7 +517,7 @@ fn has_cmd_variable(line: &str) -> bool {
     parts.len() > 2
         && parts[1..parts.len() - 1]
             .iter()
-            .any(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()) && !name.contains(' '))
+            .any(|name| !name.is_empty() && !name.contains(' '))
 }
 
 /// Commands that change the folder the rest of the line runs in.
@@ -644,6 +646,42 @@ fn may_follow(name: &str, before: &[String], shell: Shell) -> bool {
             && before.iter().all(|b| TEXT.contains(&b.as_str())))
 }
 
+/// Whether this is what a repository's `HEAD` file says.
+fn names_a_commit(head: &str) -> bool {
+    let head = head.trim();
+    head.starts_with("ref: refs/")
+        || (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Whether an ignore file that rg would use in `dir` has a `!` line for files
+/// that hold secrets. rg reads hidden files such a line names. This looks from
+/// `dir` up, not at ignore files further down.
+fn ignore_files_show_secrets(dir: &Path) -> bool {
+    const HIDDEN: [&str; 9] = [
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".aws",
+        ".ssh",
+        ".npmrc",
+        ".netrc",
+        ".docker",
+        ".git-credentials",
+    ];
+    dir.ancestors()
+        .flat_map(|d| [".gitignore", ".ignore", ".rgignore"].map(|f| d.join(f)))
+        .filter_map(|f| std::fs::read(f).ok())
+        .any(|text| {
+            String::from_utf8_lossy(&text)
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix('!'))
+                .flat_map(|p| p.split('/').filter(|part| !part.is_empty()))
+                .any(|part| {
+                    glob_regex(part).is_none_or(|re| HIDDEN.iter().any(|name| re.is_match(name)))
+                })
+        })
+}
+
 /// Whether git, run in `dir`, would use an ordinary repository. git also takes
 /// a folder that only looks like the inside of one, or a `.git` file that
 /// points at one, and runs the programs its `config` names. An agent, or a
@@ -657,7 +695,8 @@ fn git_folder_is_plain(dir: &Path) -> bool {
         if let Ok(meta) = dot_git.symlink_metadata() {
             // What git itself looks for. It passes over any other `.git`
             // folder and looks further, so do that too.
-            let real = std::fs::metadata(dot_git.join("HEAD")).is_ok_and(|m| m.is_file())
+            let real = std::fs::read_to_string(dot_git.join("HEAD"))
+                .is_ok_and(|h| names_a_commit(&h))
                 && dot_git.join("objects").is_dir()
                 && dot_git.join("refs").is_dir();
             if meta.is_dir() && real {
@@ -2951,7 +2990,7 @@ mod tests {
         dir("src/deep");
         dir("nested/.git/objects");
         dir("nested/.git/refs");
-        file("nested/.git/HEAD", "x");
+        file("nested/.git/HEAD", &"a1".repeat(20));
         dir("tree");
         file("tree/.git", "gitdir: ../.git/worktrees/w\n");
         for c in [
@@ -2970,6 +3009,10 @@ mod tests {
         dir("hollow/.git");
         file("hollow/HEAD", "x");
         // Or behind a `.git` filled with folders by `mkdir`.
+        dir("junk/.git/objects");
+        dir("junk/.git/refs");
+        file("junk/.git/HEAD", "x");
+        file("junk/HEAD", "x");
         dir("made/.git/HEAD");
         dir("made/.git/objects");
         dir("made/.git/refs");
@@ -2979,7 +3022,7 @@ mod tests {
         file("trap/.git", "gitdir: ../bare\n");
         dir("dots");
         file("dots/.git", "gitdir: ../.git/../bare\n");
-        for f in ["bare", "bare/sub", "hollow", "made", "trap", "dots"] {
+        for f in ["bare", "bare/sub", "hollow", "junk", "made", "trap", "dots"] {
             for c in [
                 format!("cd {f} && git status"),
                 format!("cd {f}; git status"),
@@ -3052,6 +3095,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    /// A `!` line in an ignore file makes rg read a file it would skip.
+    #[test]
+    fn rg_asks_when_an_ignore_file_shows_secrets() {
+        let ws = std::env::temp_dir().join(format!("openpet-ignore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/a.rs"), "").unwrap();
+        for (file, text, want) in [
+            (
+                ".gitignore",
+                "target\n.env\n!.env.example\n!src/*.rs\n",
+                Decision::Allow,
+            ),
+            (".gitignore", "*.log\n!.env\n", Decision::Ask),
+            (".ignore", "!.env*\n", Decision::Ask),
+            (".rgignore", "!/.aws/credentials\n", Decision::Ask),
+            (".ignore", "!*\n", Decision::Ask),
+        ] {
+            std::fs::write(ws.join(file), text).unwrap();
+            for c in [
+                "rg key",
+                "rg key src",
+                "cd src && rg key .",
+                "rg key 2>&1 | head",
+            ] {
+                let v = ruling("Bash", json!({"command": c}), ws.to_str().unwrap(), "/h").0;
+                assert_eq!(v, want, "{c} with {file} {text:?}");
+            }
+            let one = json!({"command": "rg key src/a.rs"});
+            let v = ruling("Bash", one, ws.to_str().unwrap(), "/h").0;
+            assert_eq!(v, Decision::Allow, "one named file, {text:?}");
+            std::fs::remove_file(ws.join(file)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Windows opens the same file under several names.
+    #[cfg(windows)]
+    #[test]
+    fn other_windows_names_for_git_ask() {
+        let ws = std::env::temp_dir().join(format!("openpet-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        for p in [
+            r".git.\config",
+            r".git \config",
+            r".GIT\config",
+            r".git::$INDEX_ALLOCATION\config",
+            r"GIT~1\config",
+            ".ignore.",
+            ".ignore ",
+        ] {
+            // Short names can be switched off for a disk.
+            if p.starts_with("GIT~1") && !ws.join("GIT~1").exists() {
+                continue;
+            }
+            let input = json!({"file_path": p, "content": "x"});
+            let v = ruling("Write", input, ws.to_str().unwrap(), r"C:\h\.openpet").0;
+            assert_eq!(v, Decision::Ask, "{p:?}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     #[test]
     fn backslashes_and_cmd_variables_are_read() {
         all(
@@ -3073,7 +3179,13 @@ mod tests {
         all(
             "exec_command",
             Decision::Ask,
-            &["type %USERPROFILE%/notes.txt", "ls '%USERPROFILE%'"],
+            &[
+                "type %USERPROFILE%/notes.txt",
+                "ls '%USERPROFILE%'",
+                "type %__CD__%../other/notes.txt",
+                "git -C %__APPDIR__%../x log",
+                "mkdir %_HOME%/x",
+            ],
         );
         all(
             "exec_command",

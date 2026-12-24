@@ -132,6 +132,9 @@ every way the promise could break.
   `|`. git commands also need an ordinary repository above them, because git runs
   programs named in the config of any folder laid out like one. A listed command
   that your shell profile has replaced with something else isn't noticed.
+- **rg follows a project's ignore files.** A line such as `!.env` makes it read
+  a file it would skip. openpet asks when an ignore file in the searched folder
+  or above it does that, but doesn't look for ones further down.
 - **An allow is checked before the call runs.** A link swapped in between isn't
   noticed.
 - **The workspace is the folder the agent reports.** If it works in your home
