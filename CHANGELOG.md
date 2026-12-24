@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+Fewer questions about everyday calls. Nothing that was blocked is let through.
+If you have your own `policy.toml`, compare it with `openpet policy` to pick up
+the new allow rules.
+
+### No longer asks
+
+- A line of listed commands joined with `;`, `&&`, `||`, `|` or new lines, also
+  after one `cd` into the workspace, and with `2>&1` or `2>/dev/null`. One
+  command that isn't listed makes the whole line ask.
+- More commands that only read: `git rev-parse`, `ls-files`, `blame`, `describe`
+  and others, `git -C folder` and `--no-pager` in front of them, `sort`, `uniq`,
+  `cut`, `diff`, `sed -n '1,40p'`, and in PowerShell `Get-ChildItem`,
+  `Get-Content`, `Select-String`, `Test-Path`, `Select-Object` and others, inside
+  the workspace.
+- More options for `git log`, `git diff`, `grep`, `rg`, `ls`, `find` and `cargo`,
+  `npm run typecheck` and `check`, `bun test`, `python -m pytest`, and
+  `--version` of common tools.
+- `git add` and `mkdir` inside the workspace.
+- The agent's own to-do list, its background commands and its questions to you.
+
+### Now asks
+
+- `git` in a folder that only looks like the inside of a repository, or whose
+  `.git` file points at one: git runs programs that its config names.
+- PowerShell paths on another drive, such as `cat env:TOKEN`, on every system.
+
+### Also
+
+- `openpet replay --top N` counts what asked, by command and tool name only.
+- `openpet install` and `openpet doctor` warn when the guard runs from a `target`
+  build folder.
+- In a policy, `flags` takes `#` and `*` at the end, `values` lists options that
+  take the next word, and `args = "lines"` is for `sed -n`.
+
 ## 0.4.0
 
 Stricter blocking and a friendlier first run. Nothing to reinstall: the hooks

@@ -178,6 +178,20 @@ fn check_settings(out: &mut Vec<Line>, label: &str, path: &Path, claude: bool) -
             ),
         ));
     }
+    if let Some(prog) = w
+        .guard
+        .iter()
+        .map(|c| program_of(c))
+        .find(|p| install::in_build_folder(p))
+    {
+        out.push(line(
+            Level::Warn,
+            format!(
+                "{label}: the guard runs `{prog}`, which is in a build folder. {}",
+                install::BUILD_FOLDER_HELP
+            ),
+        ));
+    }
     for cmd in w.guard.iter().chain(&w.react).chain(&w.statusline) {
         let prog = program_of(cmd);
         if !program_exists(&prog) {
@@ -207,6 +221,15 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         Level::Ok,
         format!("openpet {} at {exe}", env!("CARGO_PKG_VERSION")),
     ));
+    if install::in_build_folder(&exe) {
+        out.push(line(
+            Level::Warn,
+            format!(
+                "this openpet is in a build folder. {}",
+                install::BUILD_FOLDER_HELP
+            ),
+        ));
+    }
     match on_path("openpet") {
         Some(p) => out.push(line(Level::Ok, format!("on PATH: {}", p.display()))),
         None => out.push(line(

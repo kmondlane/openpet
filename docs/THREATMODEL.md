@@ -81,6 +81,8 @@ every way the promise could break.
 | Hide a path in another field of the call | Deny rules see every string in it |
 | Set `OPENPET_HOME` in a project's settings | The hooks ignore it |
 | Plant a git hook, editor task or `CLAUDE.md` | `runs-later`: *ask* |
+| Plant a folder that git takes for a repository, then run `git status` in it | git is only allowed where it finds a real `.git`: *ask* |
+| Hide one unsafe command in a line of safe ones | Every command on the line has to be listed: *ask* |
 | Break the guard so that calls go through | `onFailure: "block"`, and a crash exits 2 |
 | Guard hook removed, or fails without `onFailure: "block"`, so the agent goes ahead | Pet shows `⚠ N unguarded`; `doctor` heartbeat names the session |
 | Hostile escape codes in a command or tool name | The screen and status line replace control characters before drawing |
@@ -123,6 +125,13 @@ every way the promise could break.
   command's output it can't work out, a file's contents, a `case` or a function)
   stay unread. A line with any of those is never allowed quietly; it gets *ask*,
   and nothing tells you it is dangerous. Read before you approve.
+- **A line of safe commands is as safe as each one.** An allow covers a joined
+  line only when one rule lists every command on it, and it looks paths up from
+  wherever the line's one `cd` leads. In PowerShell, where a pipe hands over
+  objects, only commands known not to open the files they are given may follow a
+  `|`. git commands also need an ordinary repository above them, because git runs
+  programs named in the config of any folder laid out like one. A listed command
+  that your shell profile has replaced with something else isn't noticed.
 - **An allow is checked before the call runs.** A link swapped in between isn't
   noticed.
 - **The workspace is the folder the agent reports.** If it works in your home
