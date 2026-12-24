@@ -1,6 +1,7 @@
 mod allow;
 mod audit;
 mod call;
+mod chain;
 mod cli;
 mod companion;
 mod demo;

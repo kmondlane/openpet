@@ -53,6 +53,25 @@ pub fn resolve(p: &str, base: &Path) -> Option<PathBuf> {
     Some(cur)
 }
 
+/// Whether `p` is spelled as the place it leads to: no links, `..` or short
+/// names on the way. A shell and the file system can disagree about where
+/// `link/..` is, so a line may only move to a folder spelled out like this.
+pub fn is_spelled_out(p: &str, base: &Path) -> bool {
+    if p.split(['/', '\\']).any(|part| part == "..") {
+        return false;
+    }
+    let spelled = if cfg!(windows) {
+        windows_spelling(p)
+    } else {
+        Some(p.to_string())
+    };
+    let (Some(spelled), Some(real)) = (spelled, resolve(p, base)) else {
+        return false;
+    };
+    std::path::absolute(base.join(spelled))
+        .is_ok_and(|full| within(&full, &real) && within(&real, &full))
+}
+
 fn missing(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
         // Windows: a name that no file can have, such as `*.rs`.

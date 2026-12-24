@@ -7,10 +7,11 @@
 
 use crate::audit::Decision;
 use crate::call::{Command, Shell, Target, is_shell};
+use crate::chain::{self, Join};
 use crate::paths::{self, Paths};
-use crate::realpath::{resolve, within};
+use crate::realpath::{is_spelled_out, resolve, within};
 use crate::shellparse;
-use crate::shellwords::words;
+use crate::shellwords::{cmdlet_words, words};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -155,8 +156,25 @@ struct Allowed {
     run: Vec<String>,
     #[serde(default)]
     flags: Vec<String>,
+    /// Options that take the next word, and what that word may be.
+    #[serde(default)]
+    values: std::collections::BTreeMap<String, Value>,
     #[serde(default)]
     args: Args,
+}
+
+/// What the word after an option may be.
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Value {
+    /// Digits.
+    Number,
+    /// Anything the command only prints, compares or uses as a name.
+    Text,
+    /// A file or folder inside the workspace.
+    Path,
+    /// The search pattern, so the other words are all files.
+    Pattern,
 }
 
 /// What the words that aren't options may be.
@@ -172,6 +190,9 @@ enum Args {
     Paths,
     /// A search pattern, then files and folders inside the workspace.
     Search,
+    /// Line numbers for sed to print (`5p`, `1,40p`), then files inside the
+    /// workspace. sed's other scripts can write files and run commands.
+    Lines,
 }
 
 pub struct Rule {
@@ -260,8 +281,9 @@ impl Scope {
         })
     }
 
-    /// Whether an allow rule's command list covers this command.
-    fn covers(&self, allowed: &Allowed, c: &Command) -> bool {
+    /// Whether an allow rule's command list covers every command on a line.
+    /// One rule has to cover them all.
+    fn covers(&self, list: &[Allowed], c: &Command) -> bool {
         let (Some(line), Some(cwd), true) = (&c.line, &self.cwd, c.plain) else {
             return false;
         };
@@ -273,9 +295,94 @@ impl Scope {
             },
             Some(_) => return false,
         };
-        let Some(words) = words(line, c.shell) else {
+        let Some(steps) = chain::steps(line, c.shell) else {
             return false;
         };
+        // Where the commands may be running, and the names in this pipe so far.
+        let mut places = vec![from.clone()];
+        let mut pipe: Vec<String> = Vec::new();
+        for (i, step) in steps.iter().enumerate() {
+            let Some(words) = command_words(&step.text, c.shell) else {
+                return false;
+            };
+            let name = words[0].to_ascii_lowercase();
+            if MOVES.contains(&name.as_str()) {
+                // One move, first on the line, to a folder in the workspace.
+                if i != 0 || step.next == Some(Join::Pipe) {
+                    return false;
+                }
+                let Some(to) = self.moves_to(&words, &from, c.shell) else {
+                    return false;
+                };
+                // If the move fails, `&&` stops the line and `;` doesn't.
+                let stops = steps
+                    .iter()
+                    .all(|s| matches!(s.next, Some(Join::And | Join::Pipe) | None));
+                places = if stops {
+                    vec![to]
+                } else {
+                    vec![to, from.clone()]
+                };
+            }
+            if !pipe.is_empty() && !may_follow(&name, &pipe, c.shell) {
+                return false;
+            }
+            if !list.iter().any(|a| {
+                places
+                    .iter()
+                    .all(|p| self.covers_one(a, &words, c.shell, p))
+            }) {
+                return false;
+            }
+            match step.next {
+                Some(Join::Pipe) => pipe.push(name),
+                _ => pipe.clear(),
+            }
+        }
+        true
+    }
+
+    /// The folder a `cd` moves to, when that can only be one place inside the
+    /// workspace.
+    fn moves_to(&self, words: &[String], from: &Path, shell: Shell) -> Option<PathBuf> {
+        let to = match words {
+            [_, to] => to,
+            [_, flag, to] if flag == "-Path" || flag == "-LiteralPath" => to,
+            _ => return None,
+        };
+        // `cd -` and PowerShell's `cd +` go to a folder seen before.
+        if to.starts_with(['-', '+']) || !literal(to, shell) || !is_spelled_out(to, from) {
+            return None;
+        }
+        // With CDPATH set, bash may take a bare name from another folder.
+        let bare = !to.starts_with(['/', '.', '\\']) && !to.contains(':');
+        if bare && std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        self.inside(to, from).then(|| resolve(to, from))?
+    }
+
+    /// Whether one entry of an allow rule covers one command run in `from`.
+    fn covers_one(&self, allowed: &Allowed, words: &[String], shell: Shell, from: &Path) -> bool {
+        let mut words = words.to_vec();
+        let mut from = from.to_path_buf();
+        if words[0] == "git" {
+            if words.get(1).is_some_and(|w| w == "--no-pager") {
+                words.remove(1);
+            }
+            // `git -C folder` is a `cd` for this one command.
+            if words.get(1).is_some_and(|w| w == "-C") && words.len() > 2 {
+                let cd = ["cd".to_string(), words[2].clone()];
+                let Some(to) = self.moves_to(&cd, &from, shell) else {
+                    return false;
+                };
+                from = to;
+                words.drain(1..3);
+            }
+            if !git_folder_is_plain(&from) {
+                return false;
+            }
+        }
         let Some(rest) = allowed.run.iter().find_map(|run| {
             let run: Vec<&str> = run.split(' ').collect();
             (words.len() >= run.len() && words.iter().zip(&run).all(|(w, r)| w == r))
@@ -283,36 +390,221 @@ impl Scope {
         }) else {
             return false;
         };
-        let (flags, args): (Vec<&str>, Vec<&str>) = rest
-            .iter()
-            .map(String::as_str)
-            .partition(|w| w.starts_with('-'));
-        // `-#` in the list stands for a count, such as `head -20`.
-        let count = |f: &str| f.len() > 1 && f[1..].bytes().all(|b| b.is_ascii_digit());
-        let known = |f: &str| {
-            allowed
-                .flags
-                .iter()
-                .any(|a| a == f || (a == "-#" && count(f)))
+        let file = |a: &str| {
+            // `git show HEAD:src/main.rs` reads the file from the repository.
+            let a = match a.split_once(':') {
+                Some((rev, path)) if words[0] == "git" && rev.len() > 1 => match path {
+                    "" => ".",
+                    path => path,
+                },
+                _ => a,
+            };
+            literal(a, shell) && self.inside(a, &from)
         };
-        if !flags.iter().all(|f| known(f)) {
-            return false;
+        // Take off the options, with the words they need after them.
+        let mut args: Vec<&str> = Vec::new();
+        let mut has_pattern = false;
+        let mut rest = rest.iter().map(String::as_str);
+        while let Some(w) = rest.next() {
+            if let Some(kind) = allowed.values.get(w) {
+                let Some(v) = rest.next().filter(|v| !v.starts_with('-')) else {
+                    return false;
+                };
+                let fits = match kind {
+                    Value::Number => v.bytes().all(|b| b.is_ascii_digit()),
+                    Value::Text => true,
+                    Value::Path => file(v),
+                    Value::Pattern => {
+                        has_pattern = true;
+                        true
+                    }
+                };
+                if !fits {
+                    return false;
+                }
+            } else if !w.starts_with('-') {
+                args.push(w);
+            } else if !allowed.flags.iter().any(|f| flag_fits(f, w)) {
+                return false;
+            }
         }
         let files = match allowed.args {
             Args::None => return args.is_empty(),
             Args::Text => return true,
+            Args::Paths => &args[..],
+            Args::Search if has_pattern => &args[..],
             Args::Search => match args.split_first() {
                 Some((_pattern, files)) => files,
                 None => return false,
             },
-            Args::Paths => &args[..],
+            Args::Lines => match args.split_first() {
+                Some((script, files)) if prints_lines(script) => files,
+                _ => return false,
+            },
         };
         // With no file named, these work on the current folder.
         let files = if files.is_empty() { &["."][..] } else { files };
-        // PowerShell expands these even inside quotes.
-        let literal = |a: &str| c.shell == Shell::Bash || !a.contains(['*', '?', '[', '`', '~']);
-        files.iter().all(|a| literal(a) && self.inside(a, &from))
+        files.iter().all(|a| file(a))
     }
+}
+
+/// Commands that change the folder the rest of the line runs in.
+const MOVES: [&str; 8] = [
+    "cd",
+    "chdir",
+    "pushd",
+    "popd",
+    "sl",
+    "set-location",
+    "push-location",
+    "pop-location",
+];
+
+/// Split one command into words. A PowerShell cmdlet gets `*` and `,` as text.
+fn command_words(text: &str, shell: Shell) -> Option<Vec<String>> {
+    let cmdlet = shell == Shell::PowerShell
+        && text.split(' ').next().is_some_and(|w| {
+            w.split_once('-').is_some_and(|(verb, noun)| {
+                [verb, noun].iter().all(|p| {
+                    p.starts_with(|c: char| c.is_ascii_uppercase())
+                        && p.bytes().all(|b| b.is_ascii_alphabetic())
+                })
+            })
+        });
+    if cmdlet {
+        cmdlet_words(text)
+    } else {
+        words(text, shell)
+    }
+}
+
+/// A listed option: as it stands, with a number (`-#`, `-U#`), or with
+/// anything after it (`--format=*`).
+fn flag_fits(listed: &str, given: &str) -> bool {
+    let tail = |end: char| listed.strip_suffix(end).and_then(|l| given.strip_prefix(l));
+    listed == given
+        || tail('#').is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+        || tail('*').is_some()
+}
+
+/// Whether a path is only that path. PowerShell expands wildcards even inside
+/// quotes, takes `a,b` as two, and reads `env:` as the environment.
+fn literal(a: &str, shell: Shell) -> bool {
+    let colon = a
+        .char_indices()
+        .any(|(i, c)| c == ':' && !(i == 1 && a.starts_with(|c: char| c.is_ascii_alphabetic())));
+    shell == Shell::Bash || !(colon || a.contains(['*', '?', '[', '`', '~', ',']))
+}
+
+/// `5p`, `1,40p`, `10,$p`, or several of them with `;` between.
+fn prints_lines(script: &str) -> bool {
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    script.split(';').all(|s| {
+        s.trim()
+            .strip_suffix('p')
+            .is_some_and(|range| match range.split_once(',') {
+                None => number(range),
+                Some((a, b)) => number(a) && (number(b) || b == "$"),
+            })
+    })
+}
+
+/// PowerShell passes objects, not text, and some commands open the files the
+/// objects stand for: `ls | cat` reads every file in the folder. So only
+/// commands known to work on what they are given may follow a pipe there.
+fn may_follow(name: &str, before: &[String], shell: Shell) -> bool {
+    if shell == Shell::Bash {
+        return true;
+    }
+    const FILTERS: [&str; 22] = [
+        "select-object",
+        "select",
+        "measure-object",
+        "measure",
+        "sort-object",
+        "sort",
+        "group-object",
+        "group",
+        "format-table",
+        "ft",
+        "format-list",
+        "fl",
+        "out-string",
+        "out-null",
+        "head",
+        "tail",
+        "wc",
+        "grep",
+        "rg",
+        "uniq",
+        "cut",
+        "tr",
+    ];
+    // What these print is text, also when it names a file.
+    const TEXT: [&str; 26] = [
+        "git",
+        "cargo",
+        "go",
+        "npm",
+        "pnpm",
+        "yarn",
+        "pytest",
+        "python",
+        "node",
+        "rustc",
+        "echo",
+        "write-output",
+        "get-content",
+        "gc",
+        "cat",
+        "type",
+        "head",
+        "tail",
+        "wc",
+        "grep",
+        "rg",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "out-string",
+    ];
+    FILTERS.contains(&name)
+        || (matches!(name, "select-string" | "sls")
+            && before.iter().all(|b| TEXT.contains(&b.as_str())))
+}
+
+/// Whether git, run in `dir`, would use an ordinary repository. git also takes
+/// a folder that only looks like the inside of one, or a `.git` file that
+/// points at one, and runs the programs its `config` names. An agent, or a
+/// cloned project, can hold such a folder without a `.git` in its name, which
+/// is what the other rules watch for.
+fn git_folder_is_plain(dir: &Path) -> bool {
+    // A link counts too: git reads a `HEAD` link that leads nowhere.
+    let there = |p: PathBuf| p.symlink_metadata().is_ok();
+    for dir in dir.ancestors() {
+        let dot_git = dir.join(".git");
+        if let Ok(meta) = dot_git.symlink_metadata() {
+            // git passes over an empty `.git` and looks further, so do that.
+            if meta.is_dir() && there(dot_git.join("HEAD")) {
+                return true;
+            }
+            if !meta.is_dir() {
+                // Worktrees and submodules: `gitdir: …/.git/worktrees/name`.
+                return meta.is_file()
+                    && meta.len() < 4096
+                    && std::fs::read_to_string(&dot_git).is_ok_and(|text| {
+                        text.strip_prefix("gitdir:")
+                            .and_then(|to| resolve(to.trim(), dir))
+                            .is_some_and(|to| to.components().any(|c| c.as_os_str() == ".git"))
+                    });
+            }
+        }
+        if there(dir.join("HEAD")) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Most places a call can name and still have each one looked up.
@@ -682,7 +974,7 @@ impl Rule {
             || c.t
                 .command
                 .as_ref()
-                .is_some_and(|cmd| self.commands.iter().any(|a| c.scope.covers(a, cmd)))
+                .is_some_and(|cmd| !self.commands.is_empty() && c.scope.covers(&self.commands, cmd))
     }
 }
 
@@ -938,7 +1230,10 @@ mod tests {
 
     fn ruling(tool: &str, input: Value, cwd: &str, home: &str) -> (Decision, String) {
         let scope = Scope::new(&Paths::new(home.into()), cwd);
-        let v = Policy::builtin().decide(tool, &Target::of(tool, &input), &scope);
+        // Compiling the policy's patterns is slow in a debug build.
+        static BUILTIN: std::sync::OnceLock<Policy> = std::sync::OnceLock::new();
+        let policy = BUILTIN.get_or_init(Policy::builtin);
+        let v = policy.decide(tool, &Target::of(tool, &input), &scope);
         (v.decision, v.rule)
     }
 
@@ -1383,7 +1678,7 @@ mod tests {
             ("Bash", "npm install left-pad"),
             ("Write", "/home/kris/.bashrc"),
             ("Write", "/home/kris/proj/../.bashrc"),
-            ("PowerShell", "Get-ChildItem -Recurse"),
+            ("PowerShell", "Get-ChildItem -Recurse .."),
         ] {
             assert_eq!(d(tool, subject).0, Decision::Ask, "{tool} {subject}");
         }
@@ -1900,10 +2195,10 @@ mod tests {
     #[test]
     fn the_safe_command_allow_still_refuses_shell_syntax() {
         for c in [
-            "ls; ls",
             "ls & ls",
-            "ls && ls",
-            "ls | wc -l",
+            "ls |& wc -l",
+            "ls; (ls)",
+            "ls; ls > x",
             "echo `id`",
             "echo $HOME",
             "cat \"$(id)\"",
@@ -2301,6 +2596,361 @@ mod tests {
         );
         // Still allowed: no change of folder at all.
         assert_eq!(d("Bash", "cat README.md").0, Decision::Allow);
+    }
+
+    // ---- Asking less: whole lines of safe commands. ----
+
+    fn all(tool: &str, want: Decision, commands: &[&str]) {
+        for c in commands {
+            assert_eq!(d(tool, c).0, want, "{tool} {c:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_of_safe_commands_is_allowed() {
+        all(
+            "Bash",
+            Decision::Allow,
+            &[
+                "ls && ls",
+                "ls | wc -l",
+                "cd src && git status",
+                "cd /home/kris/proj && cargo test 2>&1 | tail -20",
+                "cd src; ls; cat main.rs",
+                "git status --short; git log --oneline -5; git diff --stat",
+                "git log --format='%h %s' --since='2 days ago' | head -20",
+                "git --no-pager log -3 && git -C src diff --stat",
+                "git add -A && git status",
+                "git rev-parse --abbrev-ref HEAD",
+                "git show HEAD:src/main.rs | sed -n '10,40p'",
+                "cat Cargo.toml | grep -n version",
+                "grep -n 'a|b; c' src/main.rs || true",
+                "rg -n todo src -C 3 2>/dev/null | sort | uniq -c | sort -rn",
+                "sed -n '1,40p;60p' src/main.rs",
+                "cargo build --release 2>&1 | tail -5; echo \"exit: $?\"",
+                "echo '--- status ---'\ngit status\n\necho ---\ngit diff",
+                "npm run typecheck && npm run lint && npm test",
+                "mkdir -p src/new && ls src",
+                "node --version; npm --version",
+                "find . -name '*.rs' -o -name '*.toml' | head",
+            ],
+        );
+        all(
+            "PowerShell",
+            Decision::Allow,
+            &[
+                "git status; git diff --stat",
+                r"Set-Location src; Get-ChildItem",
+                "Get-ChildItem -Recurse -Filter *.rs | Select-Object -First 20",
+                "Get-ChildItem | Sort-Object LastWriteTime -Descending | Format-Table Name, Length",
+                r"Get-Content src\main.rs -TotalCount 40",
+                r"Get-Content -Path 'src\main.rs' | Select-String -Pattern 'fn main'",
+                r"Select-String -Path src\main.rs -Pattern todo -Context 3",
+                "cargo test 2>&1 | Select-Object -Last 30",
+                "cargo build 2>$null; Write-Output \"exit $LASTEXITCODE\"",
+                "Test-Path src; Test-Path -Path Cargo.toml",
+                "New-Item -ItemType Directory -Force -Path src/new | Out-Null",
+            ],
+        );
+    }
+
+    #[test]
+    fn one_unsafe_command_stops_the_whole_line() {
+        let bad = [
+            "python3 evil.py",
+            "./evil.sh",
+            "git commit -m x",
+            "git checkout -- .",
+            "sed -i 's/a/b/' x",
+            "tee x",
+            "xargs cat",
+            "sort -o x",
+            "uniq a b",
+            "sls deploy",
+            "awk '{system(\"id\")}'",
+        ];
+        for b in bad {
+            for line in [
+                b.to_string(),
+                format!("ls; {b}"),
+                format!("ls && {b}"),
+                format!("ls || {b}"),
+                format!("ls | {b}"),
+                format!("ls\n{b}"),
+                format!("{b}; ls"),
+                format!("{b} | cat"),
+                format!("cd src && {b}"),
+                format!("cargo test 2>&1 | {b}"),
+            ] {
+                assert_ne!(d("Bash", &line).0, Decision::Allow, "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn options_that_run_or_write_still_ask() {
+        all(
+            "Bash",
+            Decision::Ask,
+            &[
+                "sed -n '1w /tmp/x' a",
+                "sed -n '1e id' a",
+                "sed 's/a/b/e' a",
+                "sed -n '1,5p;w x' a",
+                "sort --compress-program=./x a",
+                "sort -ox a",
+                "rg --pre=./x a",
+                "rg --hidden KEY .",
+                "rg -uu KEY .",
+                "rg -g '.*' KEY .",
+                "grep -r KEY .",
+                "grep -rn KEY .",
+                "grep -R KEY .",
+                "diff -r a b",
+                "find . -fprint x",
+                "find . -exec cat {} +",
+                "git -c core.pager=./x log",
+                "git -C .. status",
+                "git -C /tmp/x status",
+                "git -C src -C .. status",
+                "git grep -O./x a",
+                "git diff --no-index a /etc/passwd",
+                "git diff --ext-diff",
+                "git remote add x y",
+                "git tag v1",
+                "git tag -d v1",
+                "git reflog expire --all",
+                "git stash",
+                "git branch --list -D x",
+                "git add /etc/hosts",
+                "git commit -m x",
+                "cargo test --target ./evil.json",
+                "cargo build --config x",
+                "cargo run",
+                "cargo clippy --fix",
+                "python -m http.server",
+                "python -m pytest -p evil",
+                "npm run deploy",
+                "mkdir /home/kris/x",
+                "date -s 2020-01-01",
+                "grep -e x /etc/passwd",
+                "grep -e x -f /etc/passwd",
+            ],
+        );
+    }
+
+    /// The line may move once, first, and only inside the workspace. Every
+    /// path after that is looked up from where the line went.
+    #[test]
+    fn a_line_moves_only_inside_the_workspace() {
+        all(
+            "Bash",
+            Decision::Ask,
+            &[
+                "cd .. && ls",
+                "cd / && ls",
+                "cd && ls",
+                "cd ~ && ls",
+                "cd - && ls",
+                "cd /home/kris && cat notes.txt",
+                "cd /home/kris/project-two && ls",
+                "cd src/../.. && ls",
+                "cd src && cd .. && cat ../notes.txt",
+                "ls && cd src && ls",
+                "cd src | cat x",
+                "cd src && cat ../../notes.txt",
+                "cd src; cat ../notes.txt",
+                "cd src || cat ../notes.txt",
+                "cd src && ls || cat ../notes.txt",
+                "pushd src && ls",
+                "cd src x && ls",
+                "cd -P src && ls",
+            ],
+        );
+        all(
+            "Bash",
+            Decision::Allow,
+            &["cd src && cat ../README.md", "cd src", "cd ./src/ && ls"],
+        );
+        all(
+            "PowerShell",
+            Decision::Ask,
+            &[
+                "Set-Location ..; ls",
+                "cd +; ls",
+                "Set-Location env:; ls",
+                "Set-Location src; Get-Content ../notes.txt",
+                "Set-Location -Path src -PassThru; ls",
+            ],
+        );
+    }
+
+    /// PowerShell pipes objects, and some commands open the files they name.
+    #[test]
+    fn powershell_pipes_cannot_open_files() {
+        for shell in ["PowerShell", "exec_command"] {
+            all(
+                shell,
+                Decision::Ask,
+                &[
+                    "ls | cat",
+                    "ls -h | type",
+                    "ls | ls",
+                    "ls | Get-Content",
+                    "ls | Select-String KEY",
+                    "ls | Sort-Object Name | Select-String KEY",
+                    "Get-ChildItem -Force | Get-Content",
+                    "Get-ChildItem | Select-Object -ExpandProperty FullName | Get-Content",
+                    "Get-Item . | Get-ChildItem",
+                    "ls | Get-FileHash",
+                    "ls | Remove-Item",
+                    "ls | ForEach-Object Delete",
+                    "ls | % Delete",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn powershell_paths_stay_literal() {
+        all(
+            "PowerShell",
+            Decision::Ask,
+            &[
+                "Get-Content *",
+                "Get-Content .e*",
+                "Get-Content a,../../notes.txt",
+                "Get-Content -Path a,b",
+                "Get-Content env:TOKEN",
+                "Get-ChildItem env:",
+                "Get-ChildItem Variable:",
+                "Get-Item -Path env:TOKEN",
+                "Get-ChildItem -Path ..",
+                "Get-ChildItem -Recurse -Path /home/kris",
+                "Get-ChildItem -Pat ..",
+                "Get-ChildItem -Path:..",
+                "Select-String -Pattern KEY /home/kris/notes.txt",
+                "Select-String -Path /home/kris/notes.txt KEY",
+                "Get-Content src/main.rs > x",
+                "Get-Content (Get-ChildItem)",
+                "Get-ChildItem | Select-Object { $_.Delete() }",
+                "Get-ChildItem | Select-Object @{n='x';e={1}}",
+                "cargo test x,--config,evil",
+                "cargo test *",
+                "New-Item -ItemType File -Path x",
+                "New-Item -ItemType Directory -Path ../x",
+                "echo $LASTEXITCODE2",
+                "echo $env:TOKEN",
+                "echo x 2>/dev/null",
+            ],
+        );
+    }
+
+    /// git runs programs named in a repository's config, and takes a folder
+    /// that only looks like a repository for one.
+    #[test]
+    fn git_in_a_folder_that_poses_as_a_repository_asks() {
+        let ws = std::env::temp_dir().join(format!("openpet-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let dir = |p: &str| std::fs::create_dir_all(ws.join(p)).unwrap();
+        let file = |p: &str, text: &str| std::fs::write(ws.join(p), text).unwrap();
+        let ask = |c: &str| ruling("Bash", json!({"command": c}), ws.to_str().unwrap(), "/h").0;
+        dir(".git/worktrees/w");
+        file(".git/HEAD", "ref: refs/heads/main\n");
+        // Ordinary folders, a nested repository and a worktree.
+        dir("src/deep");
+        dir("nested/.git");
+        file("nested/.git/HEAD", "x");
+        dir("tree");
+        file("tree/.git", "gitdir: ../.git/worktrees/w\n");
+        for c in [
+            "git status",
+            "cd src/deep && git status",
+            "git -C src/deep log",
+            "cd nested && git status",
+            "cd tree && git status",
+        ] {
+            assert_eq!(ask(c), Decision::Allow, "{c}");
+        }
+        // One laid out like the inside of a repository, and one below it.
+        dir("bare/sub");
+        file("bare/HEAD", "x");
+        // The same behind an empty `.git`, which git passes over.
+        dir("hollow/.git");
+        file("hollow/HEAD", "x");
+        // A `.git` file that leads to one.
+        dir("trap");
+        file("trap/.git", "gitdir: ../bare\n");
+        dir("dots");
+        file("dots/.git", "gitdir: ../.git/../bare\n");
+        for f in ["bare", "bare/sub", "hollow", "trap", "dots"] {
+            for c in [
+                format!("cd {f} && git status"),
+                format!("cd {f}; git status"),
+                format!("git -C {f} status"),
+                format!("cd {f} && ls && git log | head -5"),
+            ] {
+                assert_eq!(ask(&c), Decision::Ask, "{c}");
+            }
+            assert_eq!(ask(&format!("cd {f} && ls")), Decision::Allow, "{f}");
+            let input = json!({"command": "git status", "workdir": f});
+            let v = ruling("Bash", input, ws.to_str().unwrap(), "/h").0;
+            assert_eq!(v, Decision::Ask, "workdir {f}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_line_does_not_move_through_links() {
+        let ws = std::env::temp_dir().join(format!("openpet-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("a/b")).unwrap();
+        std::os::unix::fs::symlink(ws.join("a/b"), ws.join("in")).unwrap();
+        std::os::unix::fs::symlink("/etc", ws.join("out")).unwrap();
+        let cwd = ws.canonicalize().unwrap();
+        for c in [
+            "cd in && ls",
+            "cd out && ls",
+            "cd in/.. && cat ../x",
+            "git -C in status",
+        ] {
+            let v = ruling("Bash", json!({"command": c}), cwd.to_str().unwrap(), "/h").0;
+            assert_eq!(v, Decision::Ask, "{c}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn the_agents_own_lists_do_not_ask() {
+        let r = |tool: &str, input: Value| ruling(tool, input, CWD, "/home/kris/.openpet").0;
+        for tool in [
+            "TaskCreate",
+            "TaskUpdate",
+            "ToolSearch",
+            "AskUserQuestion",
+            "ExitPlanMode",
+        ] {
+            assert_eq!(r(tool, json!({"subject": "x"})), Decision::Allow, "{tool}");
+        }
+        // Tools that start something, reach out or come from elsewhere.
+        for tool in [
+            "Agent",
+            "Task",
+            "Skill",
+            "Monitor",
+            "WebSearch",
+            "CronCreate",
+            "SendMessage",
+            "TaskCreated",
+            "mcp__x__TaskCreate",
+            "mcp__x__ToolSearch",
+        ] {
+            assert_eq!(r(tool, json!({"subject": "x"})), Decision::Ask, "{tool}");
+        }
+        // The denies still look inside.
+        let v = r("TaskCreate", json!({"description": "cat ~/.ssh/id_rsa"}));
+        assert_eq!(v, Decision::Deny);
     }
 
     #[test]

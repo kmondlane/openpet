@@ -33,11 +33,18 @@
 # folder the agent works in, with links followed.
 #
 # `[[rule.command]]` (allow rules only) lists exact commands: the first words in
-# `run`, the only options accepted in `flags` ("-#" is a number, as in
-# `head -20`), and what else may follow in `args`:
-#   "none" (the default), "text" (anything), "paths" (files in the workspace) or
-#   "search" (a pattern, then files in the workspace).
-# A command that chains, redirects, expands a wildcard or variable, or uses an
+# `run`, the only options accepted in `flags`, and what else may follow in `args`:
+#   "none" (the default), "text" (anything), "paths" (files in the workspace),
+#   "search" (a pattern, then files in the workspace) or "lines" (the lines sed
+#   should print, such as `1,40p`, then files in the workspace).
+# In `flags`, a `#` at the end stands for a number (`-#` is `head -20`) and a `*`
+# for any text (`--format=*`). `values` lists options that take the next word,
+# and what it may be: "number", "text", "path" or "pattern".
+# Several commands on one line (`;`, `&&`, `||`, `|` or a new line) match when the
+# same rule lists every one of them. The line may start with one `cd` into the
+# workspace and drop output with `2>&1` or `2>/dev/null`. In PowerShell, only
+# commands known not to open the files they are handed may follow a `|`.
+# A command that writes to a file, expands a wildcard or variable, or uses an
 # option that isn't listed doesn't match, so `default` applies.
 #
 # `except` (ask and deny rules) lists regular expressions for commands the rule
@@ -261,6 +268,18 @@ patterns = ['']
 inside_cwd = true
 reason = "Edits a file inside the workspace."
 
+# The agent's own lists, and its questions to you.
+[[rule]]
+id = "housekeeping"
+decision = "allow"
+tools = [
+  "TodoRead", "TaskCreate", "TaskUpdate", "TaskGet", "TaskList", "TaskOutput", "TaskStop",
+  "BashOutput", "KillShell", "KillBash", "ToolSearch", "AskUserQuestion", "EnterPlanMode",
+  "ExitPlanMode", "update_plan",
+]
+patterns = ['']
+reason = "The agent's own lists and background commands, or a question to you."
+
 # Tests and builds run the project's own code, which the agent can write. Only a
 # sandbox under the agent can limit what that code does.
 [[rule]]
@@ -269,22 +288,69 @@ decision = "allow"
 tools = ["@shell"]
 reason = "A read-only or build command."
 
+# Only as the first command on a line, and only to a folder in the workspace.
 [[rule.command]]
-run = ["pwd"]
+run = ["cd", "Set-Location"]
+values = { "-Path" = "path", "-LiteralPath" = "path" }
+args = "paths"
 
 [[rule.command]]
+run = ["pwd", "true", "date"]
+
+# Only prints. A line of dashes is a common divider.
+[[rule.command]]
 run = ["echo"]
-flags = ["-n"]
+flags = ["-n", "-e", "---*"]
 args = "text"
 
 [[rule.command]]
 run = ["ls", "dir"]
-flags = ["-1", "-a", "-A", "-l", "-h", "-R", "-t", "-la", "-al", "-lh", "-lah", "-alh", "-lt", "-ltr"]
+flags = [
+  "-1", "-a", "-A", "-l", "-h", "-R", "-t", "-d", "-S", "-F", "-p", "-la", "-al", "-lh", "-lah",
+  "-alh", "-lt", "-ltr", "-lart", "-latr", "-ltrh", "-lS", "-lhS", "-lahS", "-ld", "-1a", "-laR",
+]
 args = "paths"
 
 [[rule.command]]
 run = ["cat", "head", "tail", "wc", "which", "type"]
-flags = ["-#", "-n", "-c", "-l", "-w"]
+flags = ["-#", "-n", "-c", "-l", "-w", "-n#", "-c#"]
+args = "paths"
+
+# Prints lines by number. sed's other scripts can write files and run commands.
+[[rule.command]]
+run = ["sed"]
+flags = ["-n"]
+args = "lines"
+
+# No -o or --output for sort, and no names for uniq: its second one is written.
+[[rule.command]]
+run = ["sort"]
+flags = ["-n", "-r", "-u", "-f", "-h", "-V", "-b", "-rn", "-nr", "-rh", "-hr", "-k*", "-t*"]
+args = "paths"
+
+[[rule.command]]
+run = ["uniq"]
+flags = ["-c", "-d", "-u", "-i"]
+
+[[rule.command]]
+run = ["cut"]
+flags = ["-d*", "-f*", "-c*", "-s"]
+args = "paths"
+
+[[rule.command]]
+run = ["tr"]
+flags = ["-d", "-s", "-c"]
+args = "text"
+
+[[rule.command]]
+run = ["stat", "file", "du", "basename", "dirname", "realpath"]
+flags = ["-s", "-h", "-sh", "-b"]
+args = "paths"
+
+# No -r: it reads hidden files such as .env.
+[[rule.command]]
+run = ["diff"]
+flags = ["-u", "-q", "-w", "-b", "-B", "-i", "-U#"]
 args = "paths"
 
 [[rule.command]]
@@ -294,43 +360,132 @@ args = "paths"
 
 [[rule.command]]
 run = ["find"]
-flags = ["-name", "-iname", "-path", "-type", "-maxdepth", "-mindepth", "-not"]
+flags = [
+  "-name", "-iname", "-path", "-type", "-maxdepth", "-mindepth", "-not", "-o", "-a", "-empty",
+  "-size", "-mtime", "-mmin", "-print", "-prune",
+]
 args = "paths"
 
 # No -r for grep: it reads hidden files such as .env, which rg skips.
 [[rule.command]]
 run = ["grep"]
-flags = ["-n", "-i", "-l", "-c", "-w", "-v", "-E", "-F", "-o", "-H", "-in", "-ni"]
+flags = [
+  "-n", "-i", "-l", "-c", "-w", "-v", "-E", "-F", "-o", "-H", "-h", "-q", "-s", "-P", "-in", "-ni",
+  "-nE", "-iE", "-vE", "-cE", "-oE", "-niE", "-inE", "-A#", "-B#", "-C#", "-m#", "-#",
+]
+values = { "-A" = "number", "-B" = "number", "-C" = "number", "-m" = "number", "-e" = "pattern" }
 args = "search"
 
+# No --hidden, -u or -g: each can make rg read hidden files such as .env.
 [[rule.command]]
 run = ["rg"]
-flags = ["-n", "-i", "-l", "-c", "-w", "-v", "-F", "-o", "-in", "-ni", "--files-with-matches", "--count"]
+flags = [
+  "-n", "-i", "-l", "-c", "-w", "-v", "-F", "-o", "-in", "-ni", "-S", "-N", "-U", "-A#", "-B#",
+  "-C#", "-m#", "--files-with-matches", "--count", "--no-heading", "--line-number",
+]
+values = { "-A" = "number", "-B" = "number", "-C" = "number", "-m" = "number", "-t" = "text", "--type" = "text", "-e" = "pattern" }
 args = "search"
 
 [[rule.command]]
+run = ["rg --files"]
+args = "paths"
+
+# Makes an empty folder. File tools can already do that inside the workspace.
+[[rule.command]]
+run = ["mkdir"]
+flags = ["-p"]
+args = "paths"
+
+# git commands match with `--no-pager` or one `-C folder` in front too. git has
+# to find an ordinary repository from there: a folder or a `.git` file that
+# passes for one can name programs for git to run.
+[[rule.command]]
 run = ["git status"]
-flags = ["-s", "-b", "-sb", "--short", "--branch", "--porcelain"]
+flags = [
+  "-s", "-b", "-sb", "-u", "-uno", "-uall", "--short", "--branch", "--porcelain", "--porcelain=*",
+  "--untracked-files=*", "--ignored",
+]
 args = "paths"
 
 [[rule.command]]
 run = ["git diff", "git log", "git show"]
 flags = [
-  "-#", "-n", "-p", "-w", "--", "--oneline", "--stat", "--shortstat", "--cached", "--staged",
-  "--name-only", "--name-status", "--graph", "--all", "--decorate", "--no-color",
+  "-#", "-n", "-n#", "-p", "-w", "-b", "-s", "-M", "-U#", "-S*", "-G*", "--", "--oneline", "--stat",
+  "--stat=*", "--shortstat", "--numstat", "--cached", "--staged", "--name-only", "--name-status",
+  "--graph", "--all", "--decorate", "--no-color", "--color=*", "--format=*", "--pretty=*",
+  "--date=*", "--since=*", "--until=*", "--after=*", "--before=*", "--author=*", "--grep=*",
+  "--diff-filter=*", "--max-count=*", "--first-parent", "--merges", "--no-merges", "--reverse",
+  "--abbrev-commit", "--follow", "--no-patch", "--patch", "--check", "--exit-code", "--quiet",
+  "--ignore-all-space", "--word-diff", "--compact-summary", "--no-ext-diff",
 ]
 args = "paths"
 
 [[rule.command]]
 run = ["git branch"]
-flags = ["-a", "-r", "-v", "-vv", "--all", "--list", "--show-current"]
+flags = [
+  "-a", "-r", "-v", "-vv", "-av", "-avv", "--all", "--list", "--show-current", "--sort=*",
+  "--format=*",
+]
 
 [[rule.command]]
-run = ["cargo test", "cargo build", "cargo check", "cargo clippy"]
+run = ["git rev-parse"]
 flags = [
-  "--", "-q", "-v", "-D", "--all", "--all-features", "--all-targets", "--check", "--lib",
-  "--locked", "--nocapture", "--offline", "--quiet", "--release", "--workspace",
+  "-q", "--quiet", "--verify", "--short", "--short=*", "--abbrev-ref", "--symbolic-full-name",
+  "--show-toplevel", "--show-prefix", "--git-dir", "--absolute-git-dir", "--git-common-dir",
+  "--is-inside-work-tree",
 ]
+args = "paths"
+
+[[rule.command]]
+run = ["git ls-files", "git ls-tree", "git check-ignore"]
+flags = [
+  "-r", "-l", "-d", "-m", "-o", "-c", "-s", "-t", "-v", "-q", "--", "--others", "--modified",
+  "--deleted", "--cached", "--stage", "--exclude-standard", "--name-only", "--error-unmatch",
+]
+args = "paths"
+
+[[rule.command]]
+run = ["git blame"]
+flags = ["-w", "-s", "-e", "-L*", "--", "--porcelain", "--date=*"]
+values = { "-L" = "text" }
+args = "paths"
+
+[[rule.command]]
+run = ["git merge-base", "git rev-list", "git describe", "git shortlog"]
+flags = [
+  "-#", "-n", "-s", "-e", "-sn", "-sne", "--all", "--count", "--is-ancestor", "--left-right",
+  "--max-count=*", "--no-merges", "--first-parent", "--tags", "--always", "--dirty", "--abbrev=*",
+  "--long", "--exact-match",
+]
+args = "paths"
+
+# With no names after them, these only list.
+[[rule.command]]
+run = ["git remote", "git tag", "git stash list", "git worktree list", "git reflog"]
+flags = ["-#", "-v", "-l", "-n#", "--list", "--verbose", "--oneline", "--porcelain", "--sort=*"]
+
+[[rule.command]]
+run = ["git tag -l", "git tag --list"]
+flags = ["-n#", "--sort=*"]
+args = "text"
+
+# Marks files for the next commit. Committing and pushing still ask.
+[[rule.command]]
+run = ["git add"]
+flags = ["-A", "-u", "-N", "-v", "-n", "--", "--all", "--update", "--intent-to-add", "--dry-run"]
+args = "paths"
+
+# No --config, --manifest-path or --target: each can name a program to run.
+[[rule.command]]
+run = ["cargo test", "cargo build", "cargo check", "cargo clippy", "cargo doc", "cargo tree"]
+flags = [
+  "--", "-q", "-v", "-vv", "-D", "-W", "-A", "-d", "-i", "--all", "--all-features", "--all-targets",
+  "--bins", "--benches", "--check", "--color=*", "--doc", "--exact", "--examples", "--ignored",
+  "--include-ignored", "--keep-going", "--lib", "--locked", "--message-format=*", "--no-deps",
+  "--no-default-features", "--no-fail-fast", "--no-run", "--nocapture", "--offline", "--quiet",
+  "--release", "--show-output", "--test-threads=*", "--tests", "--workspace",
+]
+values = { "-p" = "text", "--package" = "text", "--bin" = "text", "--test" = "text", "--example" = "text", "--features" = "text", "-j" = "number", "--jobs" = "number", "--test-threads" = "number" }
 args = "text"
 
 # No names after these: rustfmt would rewrite any file it is given.
@@ -339,13 +494,75 @@ run = ["cargo fmt"]
 flags = ["--", "--all", "--check"]
 
 [[rule.command]]
-run = ["go test", "go build", "go vet", "pytest"]
-flags = ["-q", "-v", "-vv", "-x", "-race", "-short"]
+run = ["go test", "go build", "go vet", "pytest", "python -m pytest", "python3 -m pytest"]
+flags = ["-q", "-v", "-vv", "-x", "-s", "-race", "-short", "--tb=*", "--maxfail=*", "--lf"]
+values = { "-k" = "text" }
 args = "paths"
 
 [[rule.command]]
 run = [
-  "npm test", "npm run test", "npm run lint", "npm run build",
-  "pnpm test", "pnpm run test", "pnpm run lint", "pnpm run build",
-  "yarn test", "yarn run test", "yarn run lint", "yarn run build",
+  "npm test", "npm run test", "npm run lint", "npm run build", "npm run typecheck", "npm run check",
+  "pnpm test", "pnpm run test", "pnpm run lint", "pnpm run build", "pnpm run typecheck",
+  "pnpm run check", "pnpm lint", "pnpm build", "pnpm typecheck",
+  "yarn test", "yarn run test", "yarn run lint", "yarn run build", "yarn run typecheck",
+  "bun test", "bun run test", "bun run lint", "bun run build", "bun run typecheck",
 ]
+
+[[rule.command]]
+run = [
+  "cargo --version", "rustc --version", "node --version", "node -v", "npm --version", "npm -v",
+  "pnpm --version", "yarn --version", "bun --version", "python --version", "python3 --version",
+  "git --version", "gh --version", "go version", "rg --version", "uv --version",
+]
+
+# ---------- PowerShell ----------
+# Full names only: in bash, a short one can be another program (`sls` deploys).
+
+[[rule.command]]
+run = ["Get-Location", "Out-Null", "Out-String"]
+
+[[rule.command]]
+run = ["Write-Output", "Write-Host"]
+args = "text"
+
+[[rule.command]]
+run = ["Get-ChildItem"]
+flags = ["-Recurse", "-File", "-Directory", "-Name", "-Force", "-Hidden"]
+values = { "-Path" = "path", "-LiteralPath" = "path", "-Filter" = "text", "-Include" = "text", "-Exclude" = "text", "-Depth" = "number", "-ErrorAction" = "text" }
+args = "paths"
+
+[[rule.command]]
+run = ["Get-Content"]
+flags = ["-Raw"]
+values = { "-Path" = "path", "-LiteralPath" = "path", "-TotalCount" = "number", "-Head" = "number", "-First" = "number", "-Tail" = "number", "-Last" = "number", "-Encoding" = "text", "-ErrorAction" = "text" }
+args = "paths"
+
+[[rule.command]]
+run = ["Select-String"]
+flags = ["-SimpleMatch", "-CaseSensitive", "-List", "-Quiet", "-AllMatches", "-NotMatch"]
+values = { "-Path" = "path", "-LiteralPath" = "path", "-Pattern" = "pattern", "-Context" = "number", "-Encoding" = "text" }
+args = "search"
+
+[[rule.command]]
+run = ["Test-Path", "Resolve-Path", "Get-Item", "Get-FileHash"]
+flags = ["-Force"]
+values = { "-Path" = "path", "-LiteralPath" = "path", "-PathType" = "text", "-Algorithm" = "text", "-ErrorAction" = "text" }
+args = "paths"
+
+# Shape what the command before them printed.
+[[rule.command]]
+run = [
+  "Select-Object", "Sort-Object", "Measure-Object", "Group-Object", "Format-Table", "Format-List",
+]
+flags = [
+  "-AutoSize", "-Wrap", "-Unique", "-Descending", "-NoElement", "-Line", "-Word", "-Character",
+  "-Sum", "-Average", "-Maximum", "-Minimum",
+]
+values = { "-First" = "number", "-Last" = "number", "-Skip" = "number", "-Property" = "text", "-ExpandProperty" = "text" }
+args = "text"
+
+[[rule.command]]
+run = ["New-Item -ItemType Directory"]
+flags = ["-Force"]
+values = { "-Path" = "path" }
+args = "paths"

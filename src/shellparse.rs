@@ -1812,7 +1812,13 @@ impl Parser {
                 }
                 self.expand(w, &name, false);
             }
-            Some(c) if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
+            // The last exit code: a number, whatever ran before.
+            Some('?') => {
+                self.i += 1;
+                w.text.push_str("$?");
+                w.unknown = true;
+            }
+            Some(c) if c.is_ascii_digit() || "@*#$!-".contains(c) => {
                 self.i += 1;
                 w.text.push('$');
                 w.text.push(c);
@@ -2341,6 +2347,13 @@ impl PsParser {
         }
         match self.vars.get(&name.to_ascii_lowercase()) {
             Some(v) => v.clone(),
+            // Nothing, and the last exit code. Neither is text to run.
+            None if ["null", "lastexitcode"]
+                .iter()
+                .any(|v| name.eq_ignore_ascii_case(v)) =>
+            {
+                format!("${name}")
+            }
             None => {
                 self.dynamic = true;
                 format!("${name}")

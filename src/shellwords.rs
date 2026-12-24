@@ -5,12 +5,25 @@
 use crate::call::Shell;
 
 pub fn words(line: &str, shell: Shell) -> Option<Vec<String>> {
+    split(line, shell, false)
+}
+
+/// The words of a PowerShell cmdlet call. PowerShell hands `*.rs` and `a,b` to
+/// a cmdlet as they are, so they may stand unquoted. (To a program it would
+/// spread them over several arguments.) Whoever reads a path out of these words
+/// has to refuse both.
+pub fn cmdlet_words(line: &str) -> Option<Vec<String>> {
+    split(line, Shell::PowerShell, true)
+}
+
+fn split(line: &str, shell: Shell, cmdlet: bool) -> Option<Vec<String>> {
     let line = line.trim_matches([' ', '\n', '\r', '\t']);
     let mut out: Vec<String> = Vec::new();
     let mut cur: Option<String> = None;
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
         match c {
+            '*' | '?' | ',' if cmdlet => cur.get_or_insert_default().push(c),
             ' ' => out.extend(cur.take()),
             // PowerShell reads `'a''b'` its own way, so there a quote has to
             // start the word.
@@ -21,6 +34,18 @@ pub fn words(line: &str, shell: Shell) -> Option<Vec<String>> {
                     let q = chars.next()?;
                     if q == c {
                         break;
+                    }
+                    // In double quotes bash keeps a backslash that stands
+                    // before a letter, as in "C:\Users".
+                    if c == '"'
+                        && q == '\\'
+                        && shell == Shell::Bash
+                        && chars.clone().next().is_some_and(|n| {
+                            n.is_ascii_alphanumeric() || matches!(n, '.' | '_' | '-')
+                        })
+                    {
+                        word.push(q);
+                        continue;
                     }
                     let special = q.is_control()
                         // PowerShell treats curly quotes as quotes.
@@ -76,6 +101,36 @@ mod tests {
             words(r"cat src\a.rs", Shell::PowerShell).unwrap(),
             ["cat", r"src\a.rs"]
         );
+    }
+
+    #[test]
+    fn cmdlets_take_wildcards_and_lists() {
+        assert_eq!(
+            cmdlet_words("Get-ChildItem -Filter *.rs -Include a,b").unwrap(),
+            ["Get-ChildItem", "-Filter", "*.rs", "-Include", "a,b"]
+        );
+        for c in [
+            "x (y)", "x $y", "x {y}", "x; y", "x | y", "x > y", "x @y", "x `y",
+        ] {
+            assert!(cmdlet_words(c).is_none(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn windows_paths_in_double_quotes() {
+        assert_eq!(
+            words(r#"cd "C:\Users\me""#, Shell::Bash).unwrap(),
+            ["cd", r"C:\Users\me"]
+        );
+        for c in [
+            r#"cd "a\$x""#,
+            r#"cd "a\\b""#,
+            r#"cd "a\"b""#,
+            r#"cd "a\`b""#,
+        ] {
+            assert!(words(c, Shell::Bash).is_none(), "{c:?}");
+        }
+        assert!(words(r#"cd "C:\Users""#, Shell::Unknown).is_none());
     }
 
     #[test]
