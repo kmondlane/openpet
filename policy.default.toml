@@ -36,18 +36,26 @@
 # `run`, the only options accepted in `flags`, and what else may follow in `args`:
 #   "none" (the default), "text" (anything), "paths" (files and folders in the
 #   workspace), "files" (files there, no folders), "new" (folders to make there),
-#   "search" (a pattern, then paths) or "lines" (the lines sed should print, such
-#   as `1,40p`, then paths).
+#   "search" (a pattern, then paths), "sed" or "awk" (a script that can't write
+#   files or run commands, then paths).
 # In `flags`, a `#` at the end stands for a number (`-#` is `head -20`) and a `*`
-# for any text (`--format=*`). `values` lists options that take the next word,
-# and what it may be: "number", "text", "path", "new", "name" (no folder in
-# it) or "pattern".
+# for any text (`--format=*`). `letters` lists one-letter options that can also be
+# written together (`-rnE`). `values` lists options that take the next word, and
+# what it may be: "number", "text", "path", "new", "name" (no folder in it),
+# "pattern", "glob" (source files such as `*.ts`, or `!dist`) or "sed".
 # Several commands on one line (`;`, `&&`, `||`, `|` or a new line) match when the
 # same rule lists every one of them. The line may start with one `cd` into the
-# workspace and drop output with `2>&1` or `2>/dev/null`. In PowerShell, only
-# commands known not to open the files they are handed may follow a `|`.
-# A command that writes to a file, expands a wildcard or variable, or uses an
+# workspace and drop output with `2>&1` or `2>/dev/null`. In bash it may also set
+# variables to plain text, loop over known words with `for`, and use `*` and `?`:
+# each is filled in, and what comes out has to match. In PowerShell, only commands
+# known not to open the files they are handed may follow a `|`.
+# A command that writes to a file, uses any other variable or `$(…)`, or has an
 # option that isn't listed doesn't match, so `default` applies.
+#
+# The workspace is the folder the agent works in and the git repository around it
+# (unless that repository holds your home folder). `folders` adds more, such as
+# `folders = ["~/code"]`: the agent can then read and edit everything in there
+# without asking, except what a rule below asks about or denies.
 #
 # `except` (ask and deny rules) lists regular expressions for commands the rule
 # leaves alone. One has to match the whole command line, so nothing can be added
@@ -68,6 +76,7 @@
 # whatever this file says.
 
 default = "ask"
+folders = []
 
 # ---------- deny: never, whoever asks ----------
 
@@ -277,7 +286,8 @@ decision = "allow"
 tools = [
   "TodoRead", "TaskCreate", "TaskUpdate", "TaskGet", "TaskList", "TaskOutput", "TaskStop",
   "BashOutput", "KillShell", "KillBash", "ToolSearch", "AskUserQuestion", "EnterPlanMode",
-  "ExitPlanMode", "update_plan",
+  "ExitPlanMode", "update_plan", "StructuredOutput", "ReadNotifications", "ListAgents",
+  "SubagentHandback",
 ]
 patterns = ['']
 reason = "The agent's own lists and background commands, or a question to you."
@@ -297,42 +307,58 @@ values = { "-Path" = "path", "-LiteralPath" = "path" }
 args = "paths"
 
 [[rule.command]]
-run = ["pwd", "true", "date"]
+run = [
+  "pwd", "true", "false", ":", "date", "break", "continue", "set -e", "set -u", "set -x", "set +e",
+  "set -eu", "set -o pipefail", "set -eo pipefail", "set -euo pipefail",
+]
 
-# Only prints. A line of dashes is a common divider.
+# Only prints, waits or stops.
 [[rule.command]]
-run = ["echo"]
-flags = ["-n", "-e", "---*"]
+run = ["echo", "printf", "sleep", "seq", "exit"]
+flags = ["-n", "-e", "-ne", "---*"]
 args = "text"
 
 [[rule.command]]
-run = ["ls", "dir"]
-flags = [
-  "-1", "-a", "-A", "-l", "-h", "-R", "-t", "-d", "-S", "-F", "-p", "-la", "-al", "-lh", "-lah",
-  "-alh", "-lt", "-ltr", "-lart", "-latr", "-ltrh", "-lS", "-lhS", "-lahS", "-ld", "-1a", "-laR",
-]
+run = ["test", "["]
+letters = "fdesrxnzL"
+flags = ["-eq", "-ne", "-gt", "-lt", "-ge", "-le"]
 args = "paths"
 
 [[rule.command]]
-run = ["cat", "head", "tail", "wc", "which", "type"]
-flags = ["-#", "-n", "-c", "-l", "-w", "-n#", "-c#"]
+run = ["ls", "dir"]
+letters = "1aAlhRtrSdFpgoiksuCxnG"
 args = "paths"
 
-# Prints lines by number. sed's other scripts can write files and run commands.
+[[rule.command]]
+run = ["cat", "head", "tail", "wc", "which", "type", "nl", "tac", "rev"]
+letters = "nclwbmqvA"
+flags = ["-#", "-n#", "-c#"]
+args = "paths"
+
+# No -i: it changes the file. Scripts that write files or run commands ask.
 [[rule.command]]
 run = ["sed"]
-flags = ["-n"]
-args = "lines"
+letters = "nErsuz"
+values = { "-e" = "sed" }
+args = "sed"
+
+[[rule.command]]
+run = ["awk"]
+flags = ["-F*"]
+values = { "-F" = "text", "-v" = "text" }
+args = "awk"
 
 # No -o or --output for sort, and no names for uniq: its second one is written.
 [[rule.command]]
 run = ["sort"]
-flags = ["-n", "-r", "-u", "-f", "-h", "-V", "-b", "-rn", "-nr", "-rh", "-hr", "-k*", "-t*"]
+letters = "nrufhVbgMsz"
+flags = ["-k*", "-t*"]
+values = { "-k" = "text", "-t" = "text" }
 args = "paths"
 
 [[rule.command]]
 run = ["uniq"]
-flags = ["-c", "-d", "-u", "-i"]
+letters = "cdui"
 
 [[rule.command]]
 run = ["cut"]
@@ -341,55 +367,68 @@ args = "paths"
 
 [[rule.command]]
 run = ["tr"]
-flags = ["-d", "-s", "-c"]
+letters = "dscC"
 args = "text"
 
 [[rule.command]]
 run = ["stat", "file", "du", "basename", "dirname", "realpath"]
-flags = ["-s", "-h", "-sh", "-b"]
+letters = "shbakmc"
+flags = ["-d#", "--max-depth=*", "--format=*", "--printf=*"]
+args = "paths"
+
+[[rule.command]]
+run = ["md5sum", "sha1sum", "sha256sum", "cksum", "cmp", "comm", "paste"]
+flags = ["-s", "-12", "-13", "-23", "-d*"]
 args = "paths"
 
 # No -r and no folders: both read hidden files such as .env.
 [[rule.command]]
 run = ["diff"]
-flags = ["-u", "-q", "-w", "-b", "-B", "-i", "-U#"]
+letters = "uqwbBi"
+flags = ["-U#"]
 args = "files"
 
 [[rule.command]]
 run = ["tree"]
 flags = ["-L", "-a", "-d"]
+values = { "-I" = "text" }
 args = "paths"
 
 [[rule.command]]
 run = ["find"]
 flags = [
   "-name", "-iname", "-path", "-type", "-maxdepth", "-mindepth", "-not", "-o", "-a", "-empty",
-  "-size", "-mtime", "-mmin", "-print", "-prune",
+  "-size", "-mtime", "-mmin", "-newer", "-print", "-prune", "-#",
 ]
 args = "paths"
 
-# No -r for grep: it reads hidden files such as .env, which rg skips.
+# With -r, openpet first looks through the folder: a file with a protected name
+# in it, such as .env, or very many files, and it asks. It doesn't look when
+# --include only takes source files.
 [[rule.command]]
 run = ["grep"]
+letters = "nilLcwvxEFoHhqsPrI"
 flags = [
-  "-n", "-i", "-l", "-c", "-w", "-v", "-E", "-F", "-o", "-H", "-h", "-q", "-s", "-P", "-in", "-ni",
-  "-nE", "-iE", "-vE", "-cE", "-oE", "-niE", "-inE", "-A#", "-B#", "-C#", "-m#", "-#",
+  "-A#", "-B#", "-C#", "-m#", "-#", "--include=*", "--exclude=*", "--exclude-dir=*", "--color=*",
+  "--recursive", "--count", "--line-number", "--ignore-case",
 ]
 values = { "-A" = "number", "-B" = "number", "-C" = "number", "-m" = "number", "-e" = "pattern" }
 args = "search"
 
-# No --hidden, -u or -g: each can make rg read hidden files such as .env.
+# No --hidden, -u, -L or --glob: each can make rg read files it would skip.
 [[rule.command]]
 run = ["rg"]
+letters = "nilcwvFosSNUHIxPpq"
 flags = [
-  "-n", "-i", "-l", "-c", "-w", "-v", "-F", "-o", "-in", "-ni", "-S", "-N", "-U", "-A#", "-B#",
-  "-C#", "-m#", "--files-with-matches", "--count", "--no-heading", "--line-number",
+  "-A#", "-B#", "-C#", "-m#", "--files-with-matches", "--count", "--no-heading", "--line-number",
+  "--type=*", "--color=*", "--ignore-case", "--fixed-strings",
 ]
-values = { "-A" = "number", "-B" = "number", "-C" = "number", "-m" = "number", "-t" = "text", "--type" = "text", "-e" = "pattern" }
+values = { "-A" = "number", "-B" = "number", "-C" = "number", "-m" = "number", "-t" = "text", "--type" = "text", "-e" = "pattern", "-g" = "glob", "--glob" = "glob" }
 args = "search"
 
 [[rule.command]]
 run = ["rg --files"]
+values = { "-g" = "glob", "--glob" = "glob" }
 args = "paths"
 
 # Makes an empty folder. File tools can already do that inside the workspace.
@@ -421,6 +460,15 @@ flags = [
   "--ignore-all-space", "--word-diff", "--compact-summary", "--no-ext-diff",
 ]
 args = "paths"
+
+# Searches the files git tracks. The names after the pattern have to exist as
+# files or folders, so that none is taken for a commit.
+[[rule.command]]
+run = ["git grep"]
+letters = "nilLcwvEFohHIP"
+flags = ["--", "-A#", "-B#", "-C#", "--count", "--line-number"]
+values = { "-A" = "number", "-B" = "number", "-C" = "number", "-e" = "pattern" }
+args = "search"
 
 [[rule.command]]
 run = ["git branch"]
@@ -515,7 +563,7 @@ run = [
 # Not yarn or pnpm: a file in the project can make them run another copy.
 [[rule.command]]
 run = [
-  "cargo --version", "rustc --version", "node --version", "node -v", "npm --version", "npm -v",
+  "uname", "uname -a", "whoami", "cargo --version", "rustc --version", "node --version", "node -v", "npm --version", "npm -v",
   "bun --version", "python --version", "python3 --version",
   "git --version", "gh --version", "go version", "rg --version", "uv --version",
 ]

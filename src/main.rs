@@ -1,5 +1,6 @@
 mod allow;
 mod audit;
+mod bashline;
 mod call;
 mod chain;
 mod cli;
@@ -7,6 +8,7 @@ mod companion;
 mod demo;
 mod doctor;
 mod export;
+mod files;
 mod guard;
 mod install;
 mod lens;

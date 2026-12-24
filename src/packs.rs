@@ -213,10 +213,7 @@ mod tests {
 
     /// The pack alone, so a built-in rule that also asks can't hide it.
     fn only(pack: &str, cmd: &str) -> (Decision, String) {
-        let mut p = Policy {
-            default: Decision::Allow,
-            rules: Vec::new(),
-        };
+        let mut p = Policy::empty(Decision::Allow);
         p.add_pack(pack, text(pack).unwrap()).unwrap();
         rule_for(&p, cmd)
     }

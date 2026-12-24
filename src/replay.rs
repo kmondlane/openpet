@@ -251,6 +251,9 @@ pub struct Asked {
     pub shapes: BTreeMap<&'static str, usize>,
     /// Tools other than the shell and MCP -> asked calls.
     pub tools: BTreeMap<String, usize>,
+    /// The first thing that kept a shell line off the allow list, or where the
+    /// file of another tool was -> asked calls.
+    pub why: BTreeMap<String, usize>,
 }
 
 /// Programs whose second word says what they do.
@@ -292,7 +295,7 @@ const SUBCOMMANDS: &[&str] = &[
 pub fn head_of(command: &str) -> String {
     let mut words = command.split_whitespace();
     let Some(first) = words.next() else {
-        return "(empty)".into();
+        return "(only sets a variable)".into();
     };
     if first.contains('=') && !first.starts_with(['-', '/', '.']) {
         return "(sets a variable first)".into();
@@ -359,6 +362,12 @@ pub fn score(policy: &Policy, paths: &Paths, calls: &[Call]) -> Scored {
         }
         if v.decision == Decision::Ask {
             s.asked.add(c);
+            // Only what no rule covers. The other asks have a rule's name.
+            if v.rule == "default" || v.rule == "unparsed" {
+                if let Some(why) = why(policy, c, &scope) {
+                    *s.asked.why.entry(why).or_default() += 1;
+                }
+            }
         }
         s.by_rule
             .entry(v.rule)
@@ -366,6 +375,25 @@ pub fn score(policy: &Policy, paths: &Paths, calls: &[Call]) -> Scored {
             .1 += 1;
     }
     s
+}
+
+/// What kept a call off the allow rules, without any of its text.
+fn why(policy: &Policy, c: &Call, scope: &Scope) -> Option<String> {
+    if is_shell(&c.tool) {
+        return policy.why_not_listed(&c.target, scope);
+    }
+    let path = c.target.paths.first()?;
+    let place = crate::realpath::resolve(path, Path::new(&c.cwd));
+    let home = crate::paths::home_dir();
+    let below = |p: &Path, dir: PathBuf| crate::realpath::within(p, &dir);
+    let at = match place {
+        None => "a path openpet can't place",
+        Some(p) if below(&p, std::env::temp_dir()) => "the temp folder",
+        Some(p) if below(&p, home.join(".claude")) => "~/.claude",
+        Some(p) if below(&p, home) => "elsewhere in the home folder",
+        Some(_) => "elsewhere",
+    };
+    Some(format!("{} in {at}", c.tool))
 }
 
 impl Asked {
@@ -427,6 +455,10 @@ pub fn top(s: &Scored, n: usize) -> String {
     out.push_str(&top_lines(&shapes, n));
     out.push_str("\nCommands in shell lines that asked (a line counts once per command):\n");
     out.push_str(&top_lines(&a.heads, n));
+    if !a.why.is_empty() {
+        out.push_str("\nWhat kept calls that no rule covers from being allowed:\n");
+        out.push_str(&top_lines(&a.why, n));
+    }
     if !a.tools.is_empty() {
         out.push_str("\nOther tools that asked:\n");
         out.push_str(&top_lines(&a.tools, n));

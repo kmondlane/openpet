@@ -53,10 +53,22 @@ pub fn resolve(p: &str, base: &Path) -> Option<PathBuf> {
     Some(cur)
 }
 
-/// Whether `p` is spelled as the place it leads to: no links, `..` or short
-/// names on the way. A shell and the file system can disagree about where
-/// `link/..` is, so a line may only move to a folder spelled out like this.
+/// Whether `p` is spelled as the place it leads to: no links or short names on
+/// the way, and `..` only at the start. A shell and the file system can
+/// disagree about where `link/..` is, so a line may only move to a folder
+/// spelled out like this. `base` has to be a real path itself.
 pub fn is_spelled_out(p: &str, base: &Path) -> bool {
+    let mut base = base.to_path_buf();
+    let mut p = p;
+    while let Some(rest) = p.strip_prefix("..") {
+        base.pop();
+        match rest.strip_prefix(['/', '\\']) {
+            Some(rest) => p = rest,
+            None if rest.is_empty() => p = ".",
+            None => return false,
+        }
+    }
+    let p = if p.is_empty() { "." } else { p };
     if p.split(['/', '\\']).any(|part| part == "..") {
         return false;
     }
@@ -65,7 +77,7 @@ pub fn is_spelled_out(p: &str, base: &Path) -> bool {
     } else {
         Some(p.to_string())
     };
-    let (Some(spelled), Some(real)) = (spelled, resolve(p, base)) else {
+    let (Some(spelled), Some(real)) = (spelled, resolve(p, &base)) else {
         return false;
     };
     std::path::absolute(base.join(spelled))
