@@ -224,6 +224,106 @@ fn install_then_uninstall_leaves_the_project_as_it_was() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A settings file that was there first, with someone else's hooks and status
+/// line, comes back with the same settings in the same order. That holds even
+/// when openpet's hook was moved into a group with theirs.
+#[test]
+fn uninstall_takes_out_only_openpets_entries() {
+    let d = sandbox("shared");
+    let p = d.join(".claude/settings.json");
+    std::fs::create_dir(d.join(".claude")).unwrap();
+    let mine = r#"{
+  "statusLine": {
+    "type": "command",
+    "command": "npx ccstatusline"
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "my-linter"
+          },
+          {
+            "type": "command",
+            "command": "openpet guard && my-own-check"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "say done"
+          }
+        ]
+      }
+    ]
+  },
+  "model": "opus",
+  "env": {
+    "A": "1"
+  }
+}
+"#;
+    std::fs::write(&p, mine).unwrap();
+    let run = |cmd: &str| {
+        let o = openpet(&d, &[cmd, "--project"]);
+        assert_eq!(o.status.code(), Some(0), "{cmd}: {}", text(&o).1);
+    };
+    run("install");
+    assert_ne!(std::fs::read_to_string(&p).unwrap(), mine);
+    run("uninstall");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
+
+    let ours = r#"{
+            "type": "command",
+            "command": "openpet guard --agent claude"
+          },
+          "#;
+    let first = mine.find("{\n            \"type\"").unwrap();
+    let mixed = format!("{}{ours}{}", &mine[..first], &mine[first..]);
+    std::fs::write(&p, mixed).unwrap();
+    run("uninstall");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A settings file openpet can't read as settings is never changed, not even to
+/// take openpet's own hooks out of it, and the exit code says so.
+#[test]
+fn a_file_openpet_cant_parse_is_never_changed() {
+    let d = sandbox("malformed");
+    let p = d.join(".claude/settings.local.json");
+    std::fs::create_dir(d.join(".claude")).unwrap();
+    let hook =
+        r#""hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"openpet guard"}]}]}"#;
+    let cases: [Vec<u8>; 6] = [
+        format!("// mine\n{{{hook}}}").into(),
+        format!("{{{hook},}}").into(),
+        format!("{{{hook}").into(),
+        format!("[{{{hook}}}]").into(),
+        format!("\u{feff}{{{hook}}}").into(),
+        [format!("{{{hook}}}").as_bytes(), &[0xff]].concat(),
+    ];
+    for bytes in &cases {
+        std::fs::write(&p, bytes).unwrap();
+        for cmd in ["uninstall", "install"] {
+            let o = openpet(&d, &[cmd]);
+            let shown = String::from_utf8_lossy(bytes);
+            assert_eq!(o.status.code(), Some(1), "{cmd}: {shown}");
+            assert_eq!(&std::fs::read(&p).unwrap(), bytes, "{cmd}: {shown}");
+        }
+    }
+    assert_eq!(std::fs::read_dir(d.join(".claude")).unwrap().count(), 1);
+    assert!(!d.join(".openpet/backups").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `--home` picks where the old settings are copied to, as it does the rest.
 #[test]
 fn backups_follow_home() {

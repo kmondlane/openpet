@@ -380,7 +380,10 @@ cargo uninstall openpet       # or delete the binary you downloaded
 Restart the agent if it was open. Your own settings stay, and a settings file that
 held nothing but openpet's entries is removed. What's left is `~/.openpet`: the
 log and its key, your pet, your policy, and copies of your settings files from
-before each change. Delete that folder if you don't want them.
+before each change, in its `backups` folder. If you installed with
+`--replace-statusline`, uninstall doesn't bring your old status line back: it's in
+the copy that install made, so take it from there first. Then delete `~/.openpet`
+if you don't want the rest.
 
 ## Where the ideas come from
 

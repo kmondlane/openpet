@@ -363,13 +363,18 @@ fn real_file(path: &Path) -> Result<PathBuf, String> {
     })
 }
 
-/// Write a file that only you can read. The settings it is made from may be
-/// private, so the text never sits in a readable file, even for a moment.
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+/// Write a file that is always a new one: whatever has its name already, a link
+/// included, is taken away first and never written through.
+fn write_new(path: &Path, text: &str, o: &mut fs::OpenOptions) -> std::io::Result<()> {
     let _ = fs::remove_file(path);
-    let mut o = fs::OpenOptions::new();
-    let mut f = audit::private(o.write(true).create_new(true)).open(path)?;
+    let mut f = o.write(true).create_new(true).open(path)?;
     f.write_all(text.as_bytes())
+}
+
+/// The same, readable by you alone. The settings it is made from may be private,
+/// so the text never sits in a readable file, even for a moment.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    write_new(path, text, audit::private(&mut fs::OpenOptions::new()))
 }
 
 /// Carry out the plan: a backup of the old file first, then the new file via a
@@ -398,7 +403,7 @@ pub fn apply(p: &Plan) -> Result<bool, String> {
     let tmp = file.with_extension("json.openpet-tmp");
     let written = match fs::metadata(&file) {
         Ok(old) => write_private(&tmp, after).and_then(|()| keep_permissions(&tmp, &old)),
-        Err(_) => fs::write(&tmp, after),
+        Err(_) => write_new(&tmp, after, &mut fs::OpenOptions::new()),
     };
     written
         .and_then(|()| fs::rename(&tmp, &file))
@@ -735,6 +740,27 @@ mod tests {
             assert!(!apply(&in_dir(plan, &d)).unwrap());
             assert_eq!(fs::read_to_string(&p).unwrap(), mine);
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A temporary file left in the project, here a link to something else, is
+    /// replaced and not written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_temporary_file_is_replaced() {
+        let d = tmpdir("tmp");
+        let p = d.join(".claude/settings.local.json");
+        let other = d.join("other.txt");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&other, "mine").unwrap();
+        let tmp = p.with_extension("json.openpet-tmp");
+        std::os::unix::fs::symlink(&other, &tmp).unwrap();
+        let o = opts(&d, Agent::Claude, Scope::Local);
+        assert!(apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "mine");
+        assert!(!p.is_symlink());
+        assert!(read(&p)["hooks"]["PreToolUse"].is_array());
+        assert!(!tmp.exists());
         let _ = fs::remove_dir_all(&d);
     }
 

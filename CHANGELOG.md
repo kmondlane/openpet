@@ -20,6 +20,8 @@ Fixes to installing and removing openpet.
   command makes it first. A folder that's already there isn't changed:
   `chmod -R go= ~/.openpet` does that.
 - With `--home DIR`, the copies of your old settings go there too.
+- The temporary file openpet writes next to a settings file is always a new one.
+- The README says where your old status line is after `--replace-statusline`.
 
 ## 0.4.0
 
