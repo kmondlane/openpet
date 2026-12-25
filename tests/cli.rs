@@ -422,7 +422,8 @@ fn project_settings_linked_inside_the_project_are_followed() {
     for (opts, folder, name) in IN_PROJECT {
         for whole_folder in [true, false] {
             let d = sandbox("inside");
-            let shared = d.join("proj/shared");
+            // Joined name by name: `mklink` reads a `/` in a path as an option.
+            let shared = d.join("proj").join("shared");
             std::fs::create_dir_all(&shared).unwrap();
             std::fs::write(shared.join(name), "{\"a\":1}").unwrap();
             let link = if whole_folder {
