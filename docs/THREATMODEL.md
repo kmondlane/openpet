@@ -1,5 +1,14 @@
 # openpet threat model
 
+openpet has two modes, and most of what follows depends on which one is on.
+
+- **Log only, the default, stops nothing.** Every call is written down with what
+  the policy would have said, and goes ahead. It helps you see afterwards what an
+  agent did. It doesn't protect you while the agent does it, and doesn't protect
+  openpet's own files from the agent.
+- **Guard mode**, which you turn on with `openpet mode guard`, carries the policy
+  out: openpet asks and blocks.
+
 ## The system
 
 ```
@@ -12,33 +21,40 @@
                │               │ appends    ┌────────────────────┐   key   ┌─────┐
                │               │──────────▶ │ audit.jsonl (HMAC) │◀────────│ key │
                └───────┬───────┘            └─────────┬──────────┘         └─────┘
-                       │ allow / ask / deny           │ reads
+                       │ guard mode: allow, ask, deny │ reads
+                       │ log only: nothing            │
                        ▼                              ▼
                   tool runs or not            openpet watch (Quill + lens), verify, statusline
 ```
 
-Everything in `~/.openpet` (policy, log, key) is the trusted state. The guard is
-the trusted code.
+Everything in `~/.openpet` (mode, policy, log, key) is the trusted state. The
+guard is the trusted code. In log only the agent can reach that folder like any
+other of your files.
 
 ## Invariants
 
-1. **A call the policy recognizes as dangerous is denied**, whatever text the
+1. **In guard mode, a call the policy recognizes as dangerous is denied**, whatever text the
    agent read: fetched code, secrets, wallet keys, `rm -rf`, sending files out,
    editing hook settings, touching openpet's folder. **A call the guard can't
    fully read is never allowed without asking.** *Checked by INV-1.*
-2. **Every attempted call is on the record before it runs.** If the record can't
-   be written (locked, unreadable, policy broken), the guard exits 2 and the
-   agent's call is blocked. *Checked by INV-2.*
+2. **Every attempted call is on the record before it runs**, in both modes. If the
+   record can't be written (locked, unreadable), guard mode blocks the call. Log
+   only lets it go ahead; in Claude Code the status line and `doctor` then show
+   the gap. *Checked by INV-2.*
 3. **Nobody without the key can change the log without it showing.** Editing,
    inserting, moving or deleting an entry breaks the HMAC chain at that line.
    Cutting the end off or deleting the log is caught against the anchor, a signed
    copy of the last head in its own file, and against a head you kept (`verify
-   --expect`) or that `openpet watch` has already seen. *Checked by INV-3.*
+   --expect`) or that `openpet watch` has already seen. Only guard mode keeps the
+   agent from the key. *Checked by INV-3.*
 4. **Only the guard writes the record.** The screen, lens and pet only read it,
    which keeps the trusted code small. *Checked by INV-4.*
-5. **If the guard can't run, the call doesn't either.** Missing, crashed, timed
-   out or unable to read its input, it blocks the call in Claude Code, and the
-   environment can't point it at another policy. *Checked by INV-5.*
+5. **In guard mode, if openpet can't run, the call doesn't either.** Missing,
+   crashed, timed out or unable to read its input, it blocks the call in Claude
+   Code, and the environment can't point it at another policy. *Checked by INV-5.*
+6. **In log only openpet never gets in the way.** It never asks about, blocks or
+   fails a call, whatever the call is and whatever goes wrong: a bad policy, a log
+   it can't write, a crash, a timeout. *Checked by INV-6.*
 
 Each "Checked by" points at [`invariants.toml`](invariants.toml): the code that
 keeps the promise, a check that runs in CI, and a change that must make that check
@@ -48,6 +64,9 @@ every way the promise could break.
 
 ## Remove a box
 
+In guard mode. In log only the calls go ahead in every row, and what's lost is
+what isn't logged.
+
 | Remove | What still holds | What's lost |
 | --- | --- | --- |
 | The policy (file deleted) | Built-in policy applies | Your custom rules |
@@ -56,10 +75,14 @@ every way the promise could break.
 | The log and the anchor | Decisions still enforced | `verify` sees a log that was never started; only `watch` and `--expect` notice |
 | The openpet binary | Claude Code blocks every call | Getting work done until you reinstall or take the hook out |
 | The key | Decisions still enforced, new key made | Every old entry fails `verify` ("key is missing"), which is loud, not silent |
+| The mode (file deleted) | Hooks installed in guard mode go on guarding | A hook that wasn't installed in guard mode only logs |
 | The hook (settings edited) | Nothing: the agent runs unguarded | Everything. The policy denies the agent editing hook settings, but you, or another program, still can |
 | `openpet watch` | All of the above | Live notice of rewrites and cuts; use `verify --expect` |
 
 ## Attacks and what catches them
+
+In guard mode an ask or a deny here stops the call. In log only it is what the log
+says about a call that went ahead; the rows about the log itself hold in both.
 
 | Attack | Caught by |
 | --- | --- |
@@ -81,8 +104,8 @@ every way the promise could break.
 | Hide a path in another field of the call | Deny rules see every string in it |
 | Set `OPENPET_HOME` in a project's settings | The hooks ignore it |
 | Plant a git hook, editor task or `CLAUDE.md` | `runs-later`: *ask* |
-| Break the guard so that calls go through | `onFailure: "block"`, and a crash exits 2 |
-| Guard hook removed, or fails without `onFailure: "block"`, so the agent goes ahead | Pet shows `⚠ N unguarded`; `doctor` heartbeat names the session |
+| Break the guard so that calls go through | `onFailure: "block"`, and a crash exits 2 (guard mode only) |
+| Hook removed or failing, so that calls go ahead unseen | Pet shows `⚠ N not logged`; `doctor` heartbeat names the session |
 | Hostile escape codes in a command or tool name | The screen and status line replace control characters before drawing |
 
 ## Known gaps (honest list)
@@ -95,13 +118,19 @@ every way the promise could break.
   openpet's folder, which the agent can't touch, and the agent can't run
   `openpet allow`.
 
-- **Watch-only blocks almost nothing.** While `openpet mode watch-only` is on,
-  only calls that touch openpet itself are blocked, along with any call whose
-  line openpet can't read in full or that names a wildcard which could match
-  openpet's or the agents' hook files; everything else is logged
-  as what would have happened and goes ahead. The mode is a file in openpet's
-  folder, which the agent can't write, and the agent can't run `openpet mode`.
-  The status line shows "◉ watch-only" while it lasts.
+- **Log only stops nothing, and nothing protects openpet from the agent in it.**
+  An agent can read the key, rewrite the log so that `verify` passes, edit the
+  policy, run `openpet allow`, change the mode or take the hooks out. The log
+  shows the call that did it, unless that call went on to rewrite the log. A head
+  you keep elsewhere (`verify --expect`) shows a rewrite. Before you turn guard
+  mode on, look at the policy and at `openpet allow list`.
+- **Guard mode is a choice you have to have made.** Up to 0.4.0 it was the default
+  and `openpet mode guard` left no trace, so after an update openpet can't tell
+  who wanted it. Everyone starts in log only, and the status line and `doctor` say
+  so until you choose.
+- **Log only can't stop Claude Code from blocking on an old hook.** Hooks
+  installed by 0.4.0 or older, or in guard mode, tell Claude Code to block when
+  openpet can't start. `doctor` names them; `openpet install` replaces them.
 
 - **Tests and builds run code the agent wrote.** A script the agent writes is
   read for what it runs and asks before it runs, and a key written into any
@@ -132,11 +161,12 @@ every way the promise could break.
   but the pattern is still only a regex. Prefer `[[rule.command]]` and
   `inside_cwd`.
 - **The heartbeat needs the status line and the react hook.** Both come from
-  the same binary, so if it's deleted the pet vanishes rather than warns. Claude
-  Code then blocks every call; run `openpet doctor`. Codex has neither, so Codex
+  the same binary, so if it's deleted the pet vanishes rather than warns. In guard
+  mode Claude Code then blocks every call; in log only it carries on. Run
+  `openpet doctor`. Codex has neither, so Codex
   sessions get no heartbeat.
 - **Gemini CLI can't ask either**, and lets a call through when a hook exits
-  with any code but 2. openpet exits 2 whenever it can't decide, but Gemini's
+  with any code but 2. In guard mode openpet exits 2 whenever it can't decide, but Gemini's
   docs don't say what happens when a hook times out. Gemini MCP tools arrive as
   `mcp_server_tool`, which can't be split reliably, so `mcp` rules don't match
   them; they get the default ask, which falls to Gemini's own confirmation.
@@ -144,6 +174,8 @@ every way the promise could break.
   "ask" leaves the call to Codex's own approvals.
 - **A shared `--project` install finds its folder through `HOME`**, which a
   project's settings may be able to change. The other installs name the folder.
+  Installed in guard mode it says so, and so turns guard mode on for everyone who
+  uses the project and hasn't chosen a mode.
 - **The status line checks the last 2 MB of the log**, and says "recent" when
   there is more. `verify` and `watch` check all of it.
 - **INV-4 is a text search.** It catches the plain ways to call the log writer

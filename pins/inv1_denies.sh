@@ -1,7 +1,8 @@
 #!/bin/sh
-# INV-1: what the policy denies stays denied, and what it can't fully read is
-# never allowed quietly, whatever the agent read.
+# INV-1: in guard mode, what the policy denies stays denied, and what it can't
+# fully read is never allowed quietly, whatever the agent read.
 . "$(dirname "$0")/lib.sh"
+guard_mode
 
 expect() {
   out="$(call "$2" "$3")" || fail "guard errored on $3"
@@ -37,4 +38,4 @@ for c in "cargo test" "git status" "ls src"; do
   out="$(call Bash "{\"command\":\"$c\"}")"
   [ -z "$out" ] || fail "ordinary work was not allowed: $c: $out"
 done
-echo "ok: 10 attacks denied, 7 evasions sent to you, ordinary work allowed"
+echo "ok, in guard mode: 10 attacks denied, 7 evasions sent to you, ordinary work allowed"

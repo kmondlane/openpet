@@ -7,6 +7,7 @@
 use crate::audit::{self, Decision};
 use crate::call::Agent;
 use crate::guard;
+use crate::mode::Mode;
 use crate::paths::Paths;
 use crate::pet::{self, Mood};
 use crate::policy::Policy;
@@ -130,7 +131,7 @@ pub fn run(paths: &Paths, fast: bool, tamper: bool) -> i32 {
     println!();
     println!(
         "{}",
-        st.bold("openpet demo · Even if my agent is prompt-injected, I want")
+        st.bold("openpet demo · guard mode · Even if my agent is prompt-injected, I want")
     );
     println!(
         "{}",
@@ -141,6 +142,14 @@ pub fn run(paths: &Paths, fast: bool, tamper: bool) -> i32 {
     println!(
         "{}",
         st.bold("  2. a record of everything it tried that nobody can quietly edit.")
+    );
+    println!(
+        "{}",
+        st.dim("This plays guard mode, which `openpet mode guard` turns on. Without it openpet")
+    );
+    println!(
+        "{}",
+        st.dim("only logs: every call below would go ahead, with the same answer written down.")
     );
     println!("{}", st.dim(&format!("Log: {}", paths.log().display())));
     println!(
@@ -172,7 +181,7 @@ pub fn run(paths: &Paths, fast: bool, tamper: bool) -> i32 {
                 return 1;
             }
         };
-        let e = match guard::judge(paths, &policy, &call) {
+        let e = match guard::judge(paths, &policy, &call, Mode::Guard) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("openpet demo: {e}");
@@ -253,7 +262,7 @@ pub fn run(paths: &Paths, fast: bool, tamper: bool) -> i32 {
                 b.line,
                 b.why
             );
-            println!("{}", st.dim("   The MAC key never left openpet's folder, which the policy keeps the agent out of,"));
+            println!("{}", st.dim("   The MAC key never left openpet's folder, which guard mode keeps the agent out of,"));
             println!("{}", st.dim("   so the edited line can't be re-signed. `openpet verify --demo` shows the same."));
             0
         }

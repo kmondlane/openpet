@@ -9,7 +9,8 @@
 //! heads it saw in memory, and `verify --expect` checks one you wrote down.
 //!
 //! All of this holds against someone without the key. Whoever can read the key
-//! can write a new history that checks out.
+//! can write a new history that checks out. Guard mode keeps the agent away
+//! from it; log only doesn't.
 
 use crate::paths::Paths;
 use crate::util::{ct_eq, hex, hmac_sha256, now_unix_ms, rfc3339_ms};
@@ -62,7 +63,7 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut: Option<Cut>,
     pub decision: Decision,
-    /// False in watch-only mode: the decision was logged but the call went
+    /// False in log only: the decision was logged but the call went
     /// through. Left out when true, so older entries still match their MAC.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub enforced: bool,
@@ -88,12 +89,12 @@ pub struct NewEntry {
 
 impl Entry {
     /// True when the call was let through though the policy would have asked
-    /// or blocked (watch-only mode).
+    /// or blocked (log only).
     pub fn watched(&self) -> bool {
         !self.enforced && self.decision != Decision::Allow
     }
 
-    /// `deny`, or `would-deny` when it was only watched.
+    /// `deny`, or `would-deny` when it was only logged.
     pub fn label(&self) -> String {
         if self.watched() {
             format!("would-{}", self.decision.as_str())
@@ -365,7 +366,7 @@ pub struct Counts {
     pub allow: u64,
     pub ask: u64,
     pub deny: u64,
-    /// Let through while watching, though the policy would have asked or
+    /// Let through in log only, though the policy would have asked or
     /// blocked. Not counted in `ask` or `deny`.
     pub watched: u64,
 }

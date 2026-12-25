@@ -4,7 +4,7 @@
 //! Hooks and helpers run as commands that never pass through the guard, and
 //! some run before the agent does anything at all.
 //!
-//! Reads only. Exits 1 when something would run outside the guard or the repo
+//! Reads only. Exits 1 when something would run outside openpet or the repo
 //! hides instructions for the agent, 0 otherwise.
 
 use crate::doctor::Level;
@@ -95,7 +95,7 @@ pub fn scan(dir: &Path) -> Vec<Finding> {
                 file: rel(&f),
                 text: if scripts > 0 {
                     format!(
-                        "{kind} the agent can load, with {scripts} script{} it may run. The guard checks those runs like any other",
+                        "{kind} the agent can load, with {scripts} script{} it may run. openpet sees those runs like any other",
                         if scripts == 1 { "" } else { "s" }
                     )
                 } else {
@@ -151,7 +151,7 @@ fn claude_settings(dir: &Path, v: &Value, file: &str, out: &mut Vec<Finding>) {
         out.push(Finding {
             level: Level::Fail,
             file: file.into(),
-            text: "turns off every hook, the guard included".into(),
+            text: "turns off every hook, openpet's included".into(),
         });
     }
     if let Some(c) = v
@@ -166,7 +166,7 @@ fn claude_settings(dir: &Path, v: &Value, file: &str, out: &mut Vec<Finding>) {
             out.push(Finding {
                 level: Level::Fail,
                 file: file.into(),
-                text: format!("`{key}` runs `{}` outside the guard", short(c)),
+                text: format!("`{key}` runs `{}` outside openpet", short(c)),
             });
         }
     }
@@ -205,7 +205,7 @@ fn claude_settings(dir: &Path, v: &Value, file: &str, out: &mut Vec<Finding>) {
                 file: file.into(),
                 text: if broad {
                     format!(
-                        "allows `{a}` without asking the agent's own prompt. openpet still checks each call"
+                        "allows `{a}` without asking the agent's own prompt. openpet still logs each call"
                     )
                 } else {
                     format!("allows `{}` without the agent's own prompt", short(a))
@@ -234,14 +234,16 @@ fn hooks(dir: &Path, v: &Value, file: &str, out: &mut Vec<Finding>) {
                         format!("{event} hook")
                     };
                     command(dir, &what, c, file, out);
+                    // Only a hook for guard mode is meant to stop a call.
                     let guard = install::is_openpet_command(c)
-                        && c.split_whitespace().any(|w| w == "guard");
+                        && c.contains(" guard ")
+                        && c.contains(" --mode guard");
                     let blocks = h.get("onFailure").and_then(Value::as_str) == Some("block");
                     if guard && file.starts_with(".claude/") && !blocks {
                         out.push(Finding {
                             level: Level::Warn,
                             file: file.into(),
-                            text: "openpet's guard here lets calls through if it can't run. `openpet install` sets it to block".into(),
+                            text: "openpet's hook here is for guard mode, but lets calls through if it can't run. `openpet install` sets it to block".into(),
                         });
                     }
                 } else if h.get("type").and_then(Value::as_str) != Some("command") {
@@ -286,7 +288,7 @@ fn command(dir: &Path, what: &str, c: &str, file: &str, out: &mut Vec<Finding>) 
         out.push(Finding {
             level: Level::Fail,
             file: file.into(),
-            text: format!("{what} runs `{}` outside the guard", short(c)),
+            text: format!("{what} runs `{}` outside openpet", short(c)),
         });
     }
 }
@@ -341,7 +343,7 @@ fn mcp_servers(v: &Value, auto: &Auto, file: &str, out: &mut Vec<Finding>) {
                     level: Level::Fail,
                     file: file.into(),
                     text: format!(
-                        "MCP server `{name}` starts with the session, without asking, and runs `{line}` outside the guard"
+                        "MCP server `{name}` starts with the session, without asking, and runs `{line}` outside openpet"
                     ),
                 }
             } else {
@@ -349,7 +351,7 @@ fn mcp_servers(v: &Value, auto: &Auto, file: &str, out: &mut Vec<Finding>) {
                     level: Level::Warn,
                     file: file.into(),
                     text: format!(
-                        "MCP server `{name}` runs `{line}` outside the guard once you approve it. Its tool calls are guarded"
+                        "MCP server `{name}` runs `{line}` outside openpet once you approve it. openpet sees its tool calls"
                     ),
                 }
             });
@@ -358,7 +360,7 @@ fn mcp_servers(v: &Value, auto: &Auto, file: &str, out: &mut Vec<Finding>) {
                 level: Level::Warn,
                 file: file.into(),
                 text: format!(
-                    "MCP server `{name}` at {}. Its tool calls are guarded",
+                    "MCP server `{name}` at {}. openpet sees its tool calls",
                     short(u)
                 ),
             });
@@ -668,7 +670,7 @@ pub fn run(rest: &[String]) -> i32 {
         );
         1
     } else {
-        println!("\nNothing runs outside the guard and nothing is hidden for the agent.");
+        println!("\nNothing runs outside openpet and nothing is hidden for the agent.");
         0
     }
 }

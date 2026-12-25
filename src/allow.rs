@@ -314,6 +314,9 @@ pub fn explain(paths: &Paths, policy: &Policy, rest: &[String]) -> i32 {
         e.verdict.rule,
         e.verdict.reason
     );
+    if crate::mode::current(paths, None) == crate::mode::Mode::LogOnly {
+        println!("openpet is in log only, so that is only written down and the call goes ahead.");
+    }
     match standing {
         Some("allow-always") => {
             println!("You allowed this call always, so the guard lets it through.")

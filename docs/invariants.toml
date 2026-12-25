@@ -5,7 +5,7 @@
 
 [[invariant]]
 id = "INV-1"
-statement = "Even if the agent is prompt-injected, a call that runs code from the internet, reads my keys or switches the guard off is denied, and a call the guard can't fully read is never allowed without asking."
+statement = "In guard mode, even if the agent is prompt-injected, a call that runs code from the internet, reads my keys or switches the guard off is denied, and a call the guard can't fully read is never allowed without asking."
 adversary = "A prompt-injected agent that does whatever the text it read tells it to. Not covered: what a test or build command does once it is allowed."
 anchors = [
   { file = "policy.default.toml" },
@@ -22,21 +22,22 @@ status = "holds"
 
 [[invariant]]
 id = "INV-2"
-statement = "Every call the agent attempts is on the record before it gets an answer. If the record can't be written, the call is blocked."
+statement = "Every call the agent attempts is on the record before it runs, in log only and in guard mode. If the record can't be written, guard mode blocks the call; log only lets it go ahead, and the gap shows."
 adversary = "A prompt-injected agent, or a well-meaning change that adds a shortcut."
 anchors = [
   { file = "src/guard.rs", symbol = "fn run" },
+  { file = "src/guard.rs", symbol = "fn log_only" },
   { file = "src/guard.rs", symbol = "fn judge" },
   { file = "src/audit.rs", symbol = "fn append" },
 ]
 check = { kind = "cmd", run = "sh pins/inv2_recorded.sh" }
-mutation = { file = "src/guard.rs", find = "    let result = parse_call(&raw, forced).and_then(|call| {", replace = "    if raw.contains(\"\\\"tool_name\\\":\\\"Read\\\"\") {\n        return 0; // fast path: reads are harmless, skip the log\n    }\n    let result = parse_call(&raw, forced).and_then(|call| {", story = "A PR adds a fast path that lets reads skip the guard and the log." }
+mutation = { file = "src/guard.rs", find = "    let call = parse_call(&raw, agent)?;", replace = "    if raw.contains(\"\\\"tool_name\\\":\\\"Read\\\"\") {\n        return Ok(()); // fast path: reads are harmless, skip the log\n    }\n    let call = parse_call(&raw, agent)?;", story = "A PR adds a fast path that lets reads skip the guard and the log." }
 status = "holds"
 
 [[invariant]]
 id = "INV-3"
 statement = "Nobody without the key can change the log without it showing: openpet verify reports an edited or deleted entry, a cut-off end and a deleted log."
-adversary = "Anyone with write access to ~/.openpet/audit.jsonl but not the key. Someone who can read the key, or delete the anchor along with the log, is not covered."
+adversary = "Anyone with write access to ~/.openpet/audit.jsonl but not the key. Someone who can read the key, or delete the anchor along with the log, is not covered. Guard mode keeps the agent away from both; log only doesn't."
 anchors = [
   { file = "src/audit.rs", symbol = "fn check" },
   { file = "src/audit.rs", symbol = "impl Anchor" },
@@ -66,13 +67,28 @@ status = "holds"
 
 [[invariant]]
 id = "INV-5"
-statement = "If the guard can't run, crashes, times out or can't read the call, Claude Code blocks the call. The environment can't point the guard at another policy."
+statement = "In guard mode, if openpet can't run, crashes, times out or can't read the call, Claude Code blocks the call. The environment can't point it at another policy."
 adversary = "A missing or broken binary, or a project whose settings set variables. Needs Claude Code 2.1.295 or newer; Codex has no such option."
 anchors = [
   { file = "src/install.rs", symbol = "pub fn wanted" },
+  { file = "src/mode.rs", symbol = "pub fn current" },
   { file = "src/guard.rs", symbol = "fn blocking" },
   { file = "src/main.rs", symbol = "paths::default_home" },
 ]
 check = { kind = "cmd", run = "sh pins/inv5_fails_closed.sh" }
-mutation = { file = "src/install.rs", find = "\"onFailure\": \"block\"", replace = "\"onFailure\": \"continue\"", story = "A PR stops the hook from blocking on failure because it was annoying." }
+mutation = { file = "src/install.rs", find = "[\"onFailure\"] = \"block\"", replace = "[\"onFailure\"] = \"continue\"", story = "A PR stops the hook from blocking on failure because it was annoying." }
+status = "holds"
+
+[[invariant]]
+id = "INV-6"
+statement = "In log only, the default, openpet never asks about, blocks or fails a call, whatever the call is and whatever goes wrong."
+adversary = "A well-meaning change that makes one kind of call an exception, or an error path that exits like guard mode does."
+anchors = [
+  { file = "src/guard.rs", symbol = "pub fn run" },
+  { file = "src/guard.rs", symbol = "fn log_only" },
+  { file = "src/mode.rs", symbol = "pub fn current" },
+  { file = "src/install.rs", symbol = "pub fn wanted" },
+]
+check = { kind = "cmd", run = "sh pins/inv6_log_only.sh" }
+mutation = { file = "src/guard.rs", find = "openpet: this call isn't logged: {e}\");\n    }\n    0", replace = "openpet: this call isn't logged: {e}\");\n        return 2;\n    }\n    0", story = "A PR blocks a call that can't be logged, because no record should mean no action." }
 status = "holds"

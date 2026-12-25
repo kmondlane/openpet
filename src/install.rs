@@ -7,7 +7,8 @@
 //! contents are copied to `~/.openpet/backups/`, outside the project (so git
 //! never sees it) and in the folder the policy keeps the agent out of.
 
-use crate::paths;
+use crate::mode::{self, Mode};
+use crate::paths::{self, Paths};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,8 @@ pub struct Opts {
     /// openpet's folder, written into the hooks so that nothing the agent's
     /// environment says can point them at another policy.
     pub home: PathBuf,
+    /// Hooks for guard mode block calls when openpet can't run.
+    pub mode: Mode,
 }
 
 /// Parse `install`/`uninstall` arguments: `[claude|codex] [--local|--project|--user]
@@ -90,6 +93,7 @@ pub fn parse(rest: &[String], exe: String, home: PathBuf) -> Result<Opts, String
         dry_run,
         replace_statusline,
         exe,
+        mode: mode::current(&Paths::new(home.clone()), None),
         home,
     })
 }
@@ -108,14 +112,14 @@ pub fn settings_path(o: &Opts) -> PathBuf {
 
 /// Is this hook command one of openpet's? Only the whole command counts: an
 /// openpet program (bare, or by a path with no shell expansion in it), one
-/// of its hook commands and at most `--home`. Anything run before or after
+/// of its hook commands and at most `--mode` and `--home`. Anything run before or after
 /// it, like `curl … | sh; openpet guard`, is not openpet's.
 pub fn is_openpet_command(cmd: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
         regex::Regex::new(concat!(
             r#"(?i)^\s*("([^"$`]*[\\/])?openpet(\.exe)?"|([^\s"'`$;&|<>()]*[\\/])?openpet(\.exe)?)"#,
-            r#"\s+(guard(\s+--agent\s+[a-z]+)?|react|statusline)"#,
+            r#"\s+(guard(\s+--agent\s+[a-z]+)?|react|statusline)(\s+--mode\s+[a-z-]+)?"#,
             r#"(\s+--home\s+("[^"$`]*"|[^\s"'`$;&|<>()]+))?\s*$"#,
         ))
         .unwrap()
@@ -134,23 +138,32 @@ fn quoted(exe: &str, sub: &str, home: Option<&Path>) -> String {
 
 /// The settings openpet wants, as JSON. `home` is None for settings that are
 /// shared, where each person's own folder applies.
-pub fn wanted(agent: Agent, exe: &str, home: Option<&Path>) -> Value {
-    match agent {
+///
+/// In log only a hook that fails has to let the call go ahead, so nothing here
+/// asks the agent to block. In guard mode the hooks also carry the mode, so
+/// that they go on guarding when openpet's folder can't be read.
+pub fn wanted(agent: Agent, exe: &str, home: Option<&Path>, mode: Mode) -> Value {
+    let guards = mode == Mode::Guard;
+    let with_mode = |sub: &str| {
+        let mode = if guards { " --mode guard" } else { "" };
+        quoted(exe, &format!("{sub}{mode}"), home)
+    };
+    let mut want = match agent {
         Agent::Claude => json!({
             "hooks": {
                 "PreToolUse": [
-                    { "matcher": "*", "hooks": [ { "type": "command", "command": quoted(exe, "guard --agent claude", home), "timeout": 10, "onFailure": "block" } ] }
+                    { "matcher": "*", "hooks": [ { "type": "command", "command": with_mode("guard --agent claude"), "timeout": 10 } ] }
                 ],
                 "PostToolUse": [
                     { "matcher": "*", "hooks": [ { "type": "command", "command": quoted(exe, "react", home), "timeout": 5 } ] }
                 ]
             },
-            "statusLine": { "type": "command", "command": quoted(exe, "statusline", home), "refreshInterval": 1 }
+            "statusLine": { "type": "command", "command": with_mode("statusline"), "refreshInterval": 1 }
         }),
         Agent::Codex => json!({
             "hooks": {
                 "PreToolUse": [
-                    { "matcher": ".*", "hooks": [ { "type": "command", "command": quoted(exe, "guard --agent codex", home), "timeout": 10, "statusMessage": "openpet is checking" } ] }
+                    { "matcher": ".*", "hooks": [ { "type": "command", "command": with_mode("guard --agent codex"), "timeout": 10, "statusMessage": if guards { "openpet is checking" } else { "openpet is logging" } } ] }
                 ]
             }
         }),
@@ -159,11 +172,15 @@ pub fn wanted(agent: Agent, exe: &str, home: Option<&Path>) -> Value {
         Agent::Gemini => json!({
             "hooks": {
                 "BeforeTool": [
-                    { "matcher": "*", "hooks": [ { "name": "openpet", "type": "command", "command": quoted(exe, "guard --agent gemini", home), "timeout": 10000 } ] }
+                    { "matcher": "*", "hooks": [ { "name": "openpet", "type": "command", "command": with_mode("guard --agent gemini"), "timeout": 10000 } ] }
                 ]
             }
         }),
+    };
+    if guards && agent == Agent::Claude {
+        want["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] = "block".into();
     }
+    want
 }
 
 /// Take every openpet hook out of `hooks.<event>`, dropping groups and events
@@ -259,7 +276,7 @@ pub fn plan_install(o: &Opts) -> Result<Plan, String> {
         notes.push(format!("replaced {replaced} older openpet hook(s)"));
     }
     let home = (o.scope != Scope::Project).then_some(o.home.as_path());
-    let Value::Object(want) = wanted(o.agent, &o.exe, home) else {
+    let Value::Object(want) = wanted(o.agent, &o.exe, home, o.mode) else {
         unreachable!()
     };
     // Hooks: append openpet's group to each event, after the user's own.
@@ -433,8 +450,18 @@ pub fn run(cmd: &str, rest: &[String], exe: String, home: PathBuf) -> i32 {
                 println!("Run /hooks in Codex to trust the new hook.");
             }
             if cmd == "install" && o.agent == Agent::Gemini {
+                println!("Restart Gemini CLI; /hooks lists the new hook.");
+            }
+            if cmd == "install" && o.mode == Mode::Guard {
+                println!("Guard mode: openpet asks and blocks as the policy says.");
+                if o.agent != Agent::Claude {
+                    println!(
+                        "This agent can't be asked by a hook, so openpet's asks fall back to its own approvals."
+                    );
+                }
+            } else if cmd == "install" {
                 println!(
-                    "Restart Gemini CLI; /hooks lists the new hook. Gemini CLI can't ask, so openpet's asks fall back to Gemini's own approvals."
+                    "Log only: openpet logs every call and stops none. `openpet mode guard`, then this command again, turns asking and blocking on."
                 );
             }
             0
@@ -459,6 +486,7 @@ mod tests {
             replace_statusline: false,
             exe: "C:\\tools\\openpet.exe".into(),
             home: "C:\\me\\pet home".into(),
+            mode: Mode::LogOnly,
         }
     }
 
@@ -501,9 +529,53 @@ mod tests {
             "\"C:/x/openpet.exe\" guard --agent claude"
         ));
         assert!(is_openpet_command("openpet statusline"));
+        assert!(is_openpet_command("openpet statusline --mode guard"));
+        assert!(is_openpet_command(
+            "\"/x/openpet\" guard --agent claude --mode guard --home \"/h/.openpet\""
+        ));
         assert!(is_openpet_command("/usr/local/bin/openpet react"));
         assert!(!is_openpet_command("npx ccstatusline"));
         assert!(!is_openpet_command("openpet-like guard"));
+    }
+
+    /// A log only hook that fails lets the call go ahead. A guard hook doesn't,
+    /// and says that it guards.
+    #[test]
+    fn only_guard_mode_installs_a_hook_that_blocks() {
+        for agent in [Agent::Claude, Agent::Codex, Agent::Gemini] {
+            let log = wanted(agent, "/x/openpet", None, Mode::LogOnly).to_string();
+            assert!(
+                !log.contains("onFailure") && !log.contains("--mode"),
+                "{log}"
+            );
+            let guard = wanted(agent, "/x/openpet", None, Mode::Guard).to_string();
+            assert!(guard.contains(" --mode guard\""), "{guard}");
+            assert_eq!(
+                guard.contains(r#""onFailure":"block""#),
+                agent == Agent::Claude
+            );
+        }
+    }
+
+    /// Installing again in log only takes the blocking out of a hook from guard
+    /// mode, or from openpet 0.4.0.
+    #[test]
+    fn a_blocking_hook_is_replaced_in_log_only() {
+        let d = tmpdir("replace");
+        let mut o = opts(&d, Agent::Claude, Scope::Local);
+        o.mode = Mode::Guard;
+        apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap();
+        let p = d.join(".claude/settings.local.json");
+        assert!(read(&p).to_string().contains("onFailure"));
+        o.mode = Mode::LogOnly;
+        apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap();
+        let now = read(&p).to_string();
+        assert!(
+            !now.contains("onFailure") && !now.contains("--mode"),
+            "{now}"
+        );
+        assert_eq!(read(&p)["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// Review: a hook that runs something else beside openpet isn't openpet's,
@@ -530,12 +602,13 @@ mod tests {
     #[test]
     fn fresh_install_writes_valid_settings() {
         let d = tmpdir("fresh");
-        let o = opts(&d, Agent::Claude, Scope::Local);
+        let mut o = opts(&d, Agent::Claude, Scope::Local);
+        o.mode = Mode::Guard;
         assert!(apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap());
         let v = read(&d.join(".claude/settings.local.json"));
         assert_eq!(
             v["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
-            "\"C:/tools/openpet.exe\" guard --agent claude --home \"C:/me/pet home\""
+            "\"C:/tools/openpet.exe\" guard --agent claude --mode guard --home \"C:/me/pet home\""
         );
         // Without this, Claude Code runs the call when the guard is missing,
         // crashes or times out.

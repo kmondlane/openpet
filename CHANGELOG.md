@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+**openpet no longer asks or blocks unless you tell it to.** It logs every call with
+what the policy would have said, and the agent carries on. If you relied on openpet
+to stop things, turn guard mode on: `openpet mode guard`, then `openpet install`.
+See [the release notes](docs/release-notes/v0.5.0.md).
+
+### Changed
+
+- Log only is the default. In it openpet never asks and never blocks: not for calls
+  that touch its own files or that it can't read, and not when the policy is
+  broken, the log can't be written, or openpet crashes or takes too long.
+- `openpet mode guard` is remembered. Before, it only removed `watch-only`, so an
+  update can't tell who chose it, and everyone starts in log only.
+- `openpet mode log-only` replaces `watch-only`, which still works and no longer
+  carries out any ask or deny.
+- `openpet install` writes hooks that can't block a call. In guard mode it writes
+  hooks that block when openpet can't run, and that go on guarding if the mode
+  can't be read (`--mode guard`).
+- With a broken policy file, log only writes down what the built-in policy would
+  have said.
+- The status line starts with "◉ log only, stops nothing", and `openpet doctor`
+  starts with the mode. "Unguarded" calls are now "not logged".
+- A status line that doesn't fit drops its last counts instead of all of them.
+- `openpet demo` plays guard mode and says so.
+
+### Promises
+
+- INV-1 and INV-5 now hold in guard mode. INV-2 blocks an unrecorded call only in
+  guard mode. INV-6 is new: log only never gets in the way.
+
 ## 0.4.0
 
 Stricter blocking and a friendlier first run. Nothing to reinstall: the hooks

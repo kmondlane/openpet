@@ -3,6 +3,7 @@
 //! what's wrong in plain words. It never writes anything.
 
 use crate::install::{self, Agent, Opts, Scope};
+use crate::mode::{self, Mode};
 use crate::paths::Paths;
 use crate::{audit, companion, guard, packs, seen, util};
 use serde_json::Value;
@@ -63,6 +64,10 @@ pub struct Wired {
     /// A guard hook lacks `onFailure: "block"`, so Claude Code runs the call
     /// when the guard can't.
     pub fails_open: bool,
+    /// A guard hook has it, so Claude Code blocks the call then.
+    pub fails_closed: bool,
+    /// The mode the guard hook was installed with, if it says.
+    pub mode: Option<Mode>,
 }
 
 pub fn wired(v: &Value) -> Wired {
@@ -71,13 +76,22 @@ pub fn wired(v: &Value) -> Wired {
         if !install::is_openpet_command(cmd) {
             return;
         }
-        let words: Vec<&str> = cmd.split_whitespace().collect();
-        if words.contains(&"guard") {
-            w.guard.push(cmd.to_string());
-        } else if words.contains(&"react") {
-            w.react.push(cmd.to_string());
-        } else if words.contains(&"statusline") {
-            w.statusline.push(cmd.to_string());
+        // What it runs comes right after the program, whose path can hold
+        // any word.
+        let after = cmd.trim_start().trim_start_matches('"');
+        let after = after.strip_prefix(program_of(cmd).as_str());
+        let after = after.unwrap_or(cmd).trim_start_matches('"');
+        let words: Vec<&str> = after.split_whitespace().collect();
+        match words.first() {
+            Some(&"guard") => {
+                let said = words.iter().position(|w| *w == "--mode");
+                let said = said.and_then(|i| Mode::parse(words.get(i + 1)?));
+                w.mode = w.mode.or(said);
+                w.guard.push(cmd.to_string());
+            }
+            Some(&"react") => w.react.push(cmd.to_string()),
+            Some(&"statusline") => w.statusline.push(cmd.to_string()),
+            _ => {}
         }
     };
     if let Some(Value::Object(hooks)) = v.get("hooks") {
@@ -94,6 +108,7 @@ pub fn wired(v: &Value) -> Wired {
                         push(&mut w, c);
                         let blocks = h.get("onFailure").and_then(Value::as_str) == Some("block");
                         w.fails_open |= w.guard.len() > guards && !blocks;
+                        w.fails_closed |= w.guard.len() > guards && blocks;
                     }
                 }
             }
@@ -109,7 +124,13 @@ pub fn wired(v: &Value) -> Wired {
     w
 }
 
-fn check_settings(out: &mut Vec<Line>, label: &str, path: &Path, claude: bool) -> bool {
+fn check_settings(
+    out: &mut Vec<Line>,
+    label: &str,
+    path: &Path,
+    claude: bool,
+    chosen: Option<Mode>,
+) -> bool {
     let raw = match std::fs::read_to_string(path) {
         Ok(r) => r,
         Err(_) => return false,
@@ -131,9 +152,13 @@ fn check_settings(out: &mut Vec<Line>, label: &str, path: &Path, claude: bool) -
     if w.guard.is_empty() && w.react.is_empty() && w.statusline.is_empty() {
         return false;
     }
+    let mode = chosen.or(w.mode).unwrap_or(Mode::LogOnly);
     let mut parts = Vec::new();
     if !w.guard.is_empty() {
-        parts.push("guard");
+        parts.push(match mode {
+            Mode::Guard => "guard",
+            Mode::LogOnly => "log only",
+        });
     }
     if claude && !w.react.is_empty() {
         parts.push("reactions");
@@ -149,7 +174,7 @@ fn check_settings(out: &mut Vec<Line>, label: &str, path: &Path, claude: bool) -
         out.push(line(
             Level::Fail,
             format!(
-                "{label}: the pet is set up but the guard isn't. Run `openpet install` to add it."
+                "{label}: the pet is set up but the hook that logs calls isn't. Run `openpet install` to add it."
             ),
         ));
     }
@@ -157,7 +182,7 @@ fn check_settings(out: &mut Vec<Line>, label: &str, path: &Path, claude: bool) -
         out.push(line(
             Level::Warn,
             format!(
-                "{label}: the guard is listed {} times, so every call is logged that many times. `openpet install` tidies this up.",
+                "{label}: openpet is listed {} times, so every call is logged that many times. `openpet install` tidies this up.",
                 w.guard.len()
             ),
         ));
@@ -170,7 +195,31 @@ fn check_settings(out: &mut Vec<Line>, label: &str, path: &Path, claude: bool) -
             ),
         ));
     }
-    if claude && w.fails_open {
+    if mode == Mode::Guard && !w.guard.is_empty() && w.mode != Some(Mode::Guard) {
+        out.push(line(
+            Level::Fail,
+            format!(
+                "{label}: this hook wasn't installed in guard mode, so calls go through unchecked if openpet can't tell its mode. Run `openpet install` again."
+            ),
+        ));
+    }
+    if mode == Mode::Guard && chosen.is_none() {
+        out.push(line(
+            Level::Warn,
+            format!(
+                "{label}: this hook turns guard mode on by itself. `openpet mode log-only` switches it off for you."
+            ),
+        ));
+    }
+    if claude && mode == Mode::LogOnly && w.fails_closed {
+        out.push(line(
+            Level::Warn,
+            format!(
+                "{label}: this hook is from guard mode, or from openpet 0.4.0 or older. Claude Code still blocks calls if openpet can't start. Run `openpet install` again to stop that."
+            ),
+        ));
+    }
+    if claude && mode == Mode::Guard && w.fails_open {
         out.push(line(
             Level::Fail,
             format!(
@@ -187,8 +236,10 @@ fn check_settings(out: &mut Vec<Line>, label: &str, path: &Path, claude: bool) -
                     "{label}: `{prog}` doesn't exist. {} Run `openpet install` again from the openpet you use now.",
                     if claude && !w.guard.is_empty() && !w.fails_open {
                         "Claude Code blocks every call until it's back."
-                    } else {
+                    } else if mode == Mode::Guard {
                         "The agent carries on when a hook can't start, so calls go through unguarded."
+                    } else {
+                        "The agent carries on when a hook can't start, so nothing is logged."
                     }
                 ),
             ));
@@ -215,6 +266,21 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         )),
     }
 
+    // The mode comes first: someone whose openpet used to block has to be able
+    // to see that it doesn't now.
+    let chosen = mode::chosen(paths);
+    out.push(match chosen {
+        Some(Mode::Guard) => line(Level::Ok, "mode: guard. openpet asks and blocks"),
+        Some(Mode::LogOnly) => line(
+            Level::Ok,
+            "mode: log only. openpet logs calls and stops none (`openpet mode guard` changes that)",
+        ),
+        None => line(
+            Level::Warn,
+            "mode: log only, the default. openpet logs calls and stops none, so it doesn't protect you. Up to 0.4.0 it asked and blocked by default. `openpet mode guard` turns that on; `openpet mode log-only` keeps it this way and hides this warning.",
+        ),
+    });
+
     // Policy.
     match guard::load_policy(paths) {
         Ok(_) if paths.policy().is_file() => out.push(line(
@@ -224,7 +290,10 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         Ok(_) => out.push(line(Level::Ok, "policy: built in")),
         Err(e) => out.push(line(
             Level::Fail,
-            format!("policy: {}", policy_problem(paths, &e)),
+            format!(
+                "policy: {}",
+                policy_problem(paths, &e, mode::current(paths, None))
+            ),
         )),
     }
 
@@ -259,16 +328,17 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         out.push(line(
             Level::Ok,
             format!(
-                "log: intact, {} entries ({} allowed, {} asked, {} blocked)",
+                "log: intact, {} entries ({} allowed, {} asked, {} blocked, {} let through and only logged)",
                 r.entries.len(),
                 r.counts.allow,
                 r.counts.ask,
-                r.counts.deny
+                r.counts.deny,
+                r.counts.watched
             ),
         ));
     }
 
-    // Heartbeat: did every tool call that ran go through the guard?
+    // Heartbeat: is every tool call that ran in the log?
     out.extend(heartbeat(
         &r.entries,
         &seen::read(paths),
@@ -302,6 +372,7 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         replace_statusline: false,
         exe: exe.clone(),
         home: paths.home.clone(),
+        mode: Mode::LogOnly,
     };
     let mut any = false;
     for (label, agent, scope) in [
@@ -322,7 +393,7 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
         ("Gemini CLI, all projects", Agent::Gemini, Scope::User),
     ] {
         let p = install::settings_path(&opts(agent, scope));
-        any |= check_settings(&mut out, label, &p, agent == Agent::Claude);
+        any |= check_settings(&mut out, label, &p, agent == Agent::Claude, chosen);
     }
     if !any {
         out.push(line(
@@ -350,14 +421,18 @@ pub fn run(paths: &Paths, dir: &Path) -> i32 {
 }
 
 /// What's wrong with the policy, and what to do about it, in words for a
-/// person: which file, that the guard blocks everything meanwhile, and the way
-/// back. `err` is what loading the policy said.
-pub fn policy_problem(paths: &Paths, err: &str) -> String {
+/// person: which file, what openpet does meanwhile, and the way back. `err` is
+/// what loading the policy said.
+pub fn policy_problem(paths: &Paths, err: &str, mode: Mode) -> String {
+    let meanwhile = match mode {
+        Mode::Guard => "the guard blocks every call",
+        Mode::LogOnly => "the log shows what the built-in policy would have said",
+    };
     let file = paths.policy();
     let detail = err.trim_end();
     if let Some(toml) = detail.strip_prefix("policy: ") {
         let mut msg = format!(
-            "{} doesn't parse, so the guard blocks every call until it's fixed. Fix it, or delete it to go back to the built-in policy (`openpet policy` prints that one).",
+            "{} doesn't parse, so {meanwhile} until it's fixed. Fix it, or delete it to go back to the built-in policy (`openpet policy` prints that one).",
             file.display()
         );
         for l in toml.lines() {
@@ -368,13 +443,13 @@ pub fn policy_problem(paths: &Paths, err: &str) -> String {
     }
     if detail.starts_with(&paths.packs().display().to_string()) {
         return format!(
-            "{detail}. The guard blocks every call until the list is fixed; `openpet packs disable NAME` takes a name out."
+            "{detail}. Until the list is fixed, {meanwhile}; `openpet packs disable NAME` takes a name out."
         );
     }
-    format!("{detail}. The guard blocks every call until this is fixed.")
+    format!("{detail}. Until this is fixed, {meanwhile}.")
 }
 
-/// Sessions in the last day where tool calls ran without a guard entry.
+/// Sessions in the last day where tool calls ran without an entry in the log.
 pub fn heartbeat(entries: &[audit::Entry], s: &seen::Seen, now: u128) -> Vec<Line> {
     const DAY_MS: u128 = 24 * 60 * 60 * 1000;
     let recent: Vec<_> = s
@@ -400,7 +475,7 @@ pub fn heartbeat(entries: &[audit::Entry], s: &seen::Seen, now: u128) -> Vec<Lin
         return vec![line(
             Level::Ok,
             format!(
-                "heartbeat: every tool call that ran went through the guard ({} session{} in the last day)",
+                "heartbeat: every tool call that ran is in the log ({} session{} in the last day)",
                 recent.len(),
                 if recent.len() == 1 { "" } else { "s" }
             ),
@@ -409,14 +484,14 @@ pub fn heartbeat(entries: &[audit::Entry], s: &seen::Seen, now: u128) -> Vec<Lin
     bad.sort_by(|a, b| b.2.cmp(&a.2));
     let mut out = vec![line(
         Level::Fail,
-        "heartbeat: tool calls ran without the guard. Its hook is missing, can't start, or timed out, and the agent went ahead. Check the settings files below.",
+        "heartbeat: tool calls ran that aren't in the log. openpet's hook is missing, can't start or write, or timed out, and the agent went ahead. Check the settings files below.",
     )];
     for (n, sid, last) in bad.iter().take(3) {
         let short: String = sid.chars().take(8).collect();
         out.push(line(
             Level::Fail,
             format!(
-                "  session {short}…: {n} unguarded, last call at {} UTC",
+                "  session {short}…: {n} not logged, last call at {} UTC",
                 util::clock(&util::rfc3339_ms(*last))
             ),
         ));
@@ -473,7 +548,7 @@ mod tests {
         );
         let out = heartbeat(&entries, &s, now);
         assert_eq!(out[0].level, Level::Fail);
-        assert!(out[1].text.contains("bad-sess") && out[1].text.contains("3 unguarded"));
+        assert!(out[1].text.contains("bad-sess") && out[1].text.contains("3 not logged"));
 
         // A day later it's history, not a live problem.
         let out = heartbeat(&entries, &s, now + 2 * 24 * 60 * 60 * 1000);
@@ -486,7 +561,7 @@ mod tests {
         let Err(err) = crate::policy::Policy::parse("garbage = [") else {
             panic!("parsed");
         };
-        let msg = policy_problem(&paths, &err);
+        let msg = policy_problem(&paths, &err, Mode::Guard);
         assert!(
             msg.starts_with(&format!("{} doesn't parse", paths.policy().display())),
             "{msg}"
@@ -500,7 +575,15 @@ mod tests {
         assert!(!msg.contains("policy: policy:"), "{msg}");
 
         let packs = format!("{}: no pack called `x`", paths.packs().display());
-        assert!(policy_problem(&paths, &packs).contains("openpet packs disable"));
+        assert!(policy_problem(&paths, &packs, Mode::Guard).contains("openpet packs disable"));
+        // Log only never blocks, so it doesn't say that it does.
+        for err in [&err, &packs] {
+            let msg = policy_problem(&paths, err, Mode::LogOnly);
+            assert!(
+                !msg.contains("block") && msg.contains("the log shows"),
+                "{msg}"
+            );
+        }
     }
 
     #[test]
@@ -515,7 +598,7 @@ mod tests {
 
     #[test]
     fn sorts_openpet_commands() {
-        let v = install::wanted(Agent::Claude, "/x/openpet", None);
+        let v = install::wanted(Agent::Claude, "/x/openpet", None, Mode::LogOnly);
         let w = wired(&v);
         assert_eq!(
             (w.guard.len(), w.react.len(), w.statusline.len()),
@@ -527,15 +610,52 @@ mod tests {
         assert!(w.guard.is_empty() && w.statusline.is_empty());
     }
 
+    /// Someone whose hooks are from 0.4.0 is told that they no longer guard, and
+    /// that they can still block when openpet is gone.
+    #[test]
+    fn says_when_the_hook_and_the_mode_differ() {
+        let root = crate::realpath::tests::tmp("doctor-mode");
+        let p = root.join("settings.json");
+        std::fs::write(root.join("openpet"), "").unwrap();
+        let exe = root.join("openpet").display().to_string();
+        let check = |v: &Value, chosen| {
+            std::fs::write(&p, v.to_string()).unwrap();
+            let mut out = Vec::new();
+            assert!(check_settings(&mut out, "t", &p, true, chosen));
+            out.iter()
+                .filter(|l| l.level != Level::Ok)
+                .map(|l| l.text.clone())
+                .collect::<Vec<_>>()
+        };
+        let log = install::wanted(Agent::Claude, &exe, None, Mode::LogOnly);
+        let guard = install::wanted(Agent::Claude, &exe, None, Mode::Guard);
+        let mut old = log.clone();
+        old["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] = "block".into();
+
+        assert!(check(&log, None).is_empty());
+        assert!(check(&guard, Some(Mode::Guard)).is_empty());
+        for (hook, chosen, want) in [
+            (&old, None, "still blocks calls if openpet can't start"),
+            (&guard, Some(Mode::LogOnly), "still blocks calls"),
+            (&guard, None, "turns guard mode on by itself"),
+            (&old, Some(Mode::Guard), "wasn't installed in guard mode"),
+            (&log, Some(Mode::Guard), "go through unchecked"),
+        ] {
+            let said = check(hook, chosen);
+            assert!(said.iter().any(|t| t.contains(want)), "{want}: {said:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn flags_a_missing_binary() {
         let d = std::env::temp_dir().join(format!("openpet-doctor-{}", std::process::id()));
         let p = d.join("settings.json");
         std::fs::create_dir_all(&d).unwrap();
-        let v = install::wanted(Agent::Claude, "/nowhere/gone/openpet", None);
+        let v = install::wanted(Agent::Claude, "/nowhere/gone/openpet", None, Mode::Guard);
         std::fs::write(&p, v.to_string()).unwrap();
         let mut out = Vec::new();
-        assert!(check_settings(&mut out, "t", &p, true));
+        assert!(check_settings(&mut out, "t", &p, true, None));
         assert!(out.iter().any(|l| l.text.contains("blocks every call")));
 
         // Hooks from openpet 0.2 and before let calls through instead.
@@ -544,7 +664,7 @@ mod tests {
         hook.as_object_mut().unwrap().remove("onFailure");
         std::fs::write(&p, old.to_string()).unwrap();
         let mut old = Vec::new();
-        assert!(check_settings(&mut old, "t", &p, true));
+        assert!(check_settings(&mut old, "t", &p, true, None));
         assert!(
             old.iter()
                 .any(|l| l.level == Level::Fail && l.text.contains("go through unchecked"))

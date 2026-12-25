@@ -215,7 +215,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             ),
             Span::styled(
                 if r.counts.watched > 0 {
-                    format!(" · {} only watched", r.counts.watched)
+                    format!(" · {} only logged", r.counts.watched)
                 } else {
                     String::new()
                 },
@@ -387,7 +387,7 @@ fn draw_feed(f: &mut Frame, app: &mut App, area: Rect) {
                 Cell::from(clock(&e.ts).to_string()),
                 Cell::from(one_line(&e.agent, 6)),
                 Cell::from(one_line(&e.tool, 10)),
-                // `~DENY`: would have been blocked, but only watched.
+                // `~DENY`: would have been blocked, but only logged.
                 Cell::from(Span::styled(
                     if e.watched() {
                         format!("~{}", e.decision.as_str().to_uppercase())

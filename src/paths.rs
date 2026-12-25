@@ -54,7 +54,7 @@ impl Paths {
     pub fn seen(&self) -> PathBuf {
         self.home.join("seen.json")
     }
-    /// Present (holding `watch-only`) while the guard only watches.
+    /// Holds the mode you chose with `openpet mode`. Missing until you do.
     pub fn mode(&self) -> PathBuf {
         self.home.join("mode")
     }

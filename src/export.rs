@@ -301,7 +301,7 @@ pub fn run(paths: &Paths, rest: &[String]) -> i32 {
     };
     if nothing_yet(paths) {
         eprintln!(
-            "openpet: nothing to export yet. The log starts with the first tool call the guard checks; `openpet install` hooks it into your agent."
+            "openpet: nothing to export yet. The log starts with the first tool call openpet sees; `openpet install` hooks it into your agent."
         );
         return 1;
     }
