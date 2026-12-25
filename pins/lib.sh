@@ -6,6 +6,9 @@ BIN="${CARGO_TARGET_DIR:-target}/debug/openpet"
 HOME_DIR="$(mktemp -d)"
 trap 'rm -rf "$HOME_DIR"' EXIT
 
+# Turn guard mode on in the folder in use. Without this openpet only logs.
+guard_mode() { "$BIN" mode guard --home "$HOME_DIR" >/dev/null || fail "can't turn guard mode on"; }
+
 # call TOOL SUBJECT-JSON : send one tool call through the guard, print its stdout
 call() {
   printf '{"session_id":"pin","cwd":"/work","tool_name":"%s","tool_input":%s}' "$1" "$2" |

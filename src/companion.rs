@@ -392,7 +392,7 @@ pub fn read_reaction(p: &Paths) -> Option<Reaction> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Tampered(String),
-    /// This many tool calls ran in this session without a guard entry.
+    /// This many tool calls ran in this session without an entry in the log.
     Unguarded(u64),
     Petted,
     Decision {
@@ -401,7 +401,7 @@ pub enum Event {
         agent: String,
         reason: String,
     },
-    /// Watch-only mode let through a call the policy would have stopped.
+    /// Log only let through a call the policy would have stopped.
     Watched {
         decision: Decision,
         tool: String,
@@ -411,7 +411,7 @@ pub enum Event {
     Reacted(ReactKind),
 }
 
-/// An unguarded call outranks everything but a broken log: it means the guard
+/// An unguarded call outranks everything but a broken log: it means openpet
 /// isn't in the loop, which matters more than anything it did.
 pub fn with_unguarded(event: Option<Event>, unguarded: u64) -> Option<Event> {
     match event {
@@ -467,7 +467,7 @@ pub fn say(e: &Event, b: &Bones, name: &str) -> String {
             if snark {
                 format!("{n} {calls} got past me. Nobody asked me. Run `openpet doctor`.")
             } else {
-                format!("{n} tool {calls} ran without me checking. Run `openpet doctor`.")
+                format!("{n} tool {calls} ran without me seeing them. Run `openpet doctor`.")
             }
         }
         Event::Petted => {
@@ -514,9 +514,9 @@ pub fn say(e: &Event, b: &Bones, name: &str) -> String {
                 "asked you about"
             };
             if snark {
-                format!("Just watching. I'd have {would} {agent}'s {tool}. {reason}")
+                format!("Just logging. I'd have {would} {agent}'s {tool}. {reason}")
             } else {
-                format!("Watching only: I'd have {would} {agent}'s {tool} call. {reason}")
+                format!("Only logging: I'd have {would} {agent}'s {tool} call. {reason}")
             }
         }
         Event::Reacted(ReactKind::CmdFailed) => {
@@ -637,9 +637,12 @@ pub fn render(st: &Status) -> Vec<String> {
             right[start + i] = r;
         }
     }
-    let short = format!("{name} · {}", st.summary.split(" · ").next().unwrap_or(""));
-    let tag = [format!("{name} · {}", st.summary), short, name.clone()]
-        .into_iter()
+    // Where it doesn't fit, the last parts go first.
+    let parts: Vec<&str> = st.summary.split(" · ").collect();
+    let tag = (1..=parts.len())
+        .rev()
+        .map(|n| format!("{name} · {}", parts[..n].join(" · ")))
+        .chain([name.clone()])
         .find(|t| t.chars().count() <= right_w)
         .unwrap_or_default();
     right[4] = tag;

@@ -1,5 +1,9 @@
 # openpet policy: what a coding agent may do without you.
 #
+# In log only, the default, openpet writes down what this policy says about a call
+# and the call goes ahead. In guard mode (`openpet mode guard`) it is carried out,
+# and that is what "asks" and "denied" mean below.
+#
 # Every tool call is checked against every rule. The strictest match wins
 # (deny > ask > allow), so an allow rule can never open up something a deny
 # rule closes. If nothing matches, `default` applies.

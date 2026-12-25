@@ -1,80 +1,95 @@
-//! Watch-only mode: the guard logs what it would have decided, signed in the
-//! same chain and marked as not enforced, and lets the call through. Use it to
-//! see what a policy would do on live work before it blocks anything.
+//! What openpet does about a call besides logging it.
 //!
-//! openpet still guards itself while watching: the rules that keep the agent
-//! out of openpet's folder and hook settings, and away from its controls, are
-//! enforced either way, so the agent can't switch watching off or on.
+//! Log only is the default: every call is logged with what the policy would
+//! have said, and the agent carries on under its own permission rules. Nothing
+//! openpet meets, a bad policy or a crash included, holds a call up.
+//!
+//! Guard mode, which you turn on with `openpet mode guard`, carries the
+//! decision out: openpet asks and blocks, and blocks what it can't judge or
+//! record.
 
 use crate::paths::Paths;
 
-/// Rules that hold even while watching.
-pub const ALWAYS_ENFORCED: [&str; 4] = [
-    "protect-openpet",
-    "protect-hooks",
-    "guard-setup",
-    "pet-controls",
-];
-
-pub fn watching(paths: &Paths) -> bool {
-    std::fs::read_to_string(paths.mode()).is_ok_and(|s| s.trim() == "watch-only")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    LogOnly,
+    Guard,
 }
 
-/// Whether a decision by this rule is carried out right now.
-pub fn enforced(watching: bool, rule: &str) -> bool {
-    !watching || ALWAYS_ENFORCED.contains(&rule)
-}
-
-/// `openpet mode [guard | watch-only]`.
-pub fn run(paths: &Paths, rest: &[String]) -> i32 {
-    match rest.first().map(String::as_str) {
-        None => {
-            if watching(paths) {
-                println!(
-                    "watch-only: calls are logged with what openpet would decide, and nothing is blocked. `openpet mode guard` switches blocking back on."
-                );
-            } else {
-                println!(
-                    "guard: openpet blocks and asks as the policy says. `openpet mode watch-only` logs instead of blocking."
-                );
-            }
-            0
-        }
-        Some("watch-only" | "watch") => {
-            let done = std::fs::create_dir_all(&paths.home)
-                .and_then(|_| std::fs::write(paths.mode(), "watch-only\n"));
-            match done {
-                Ok(()) => {
-                    println!(
-                        "Watch-only: nothing is blocked from now on, and the log marks what would have been. openpet still protects its own folder, hooks and controls. Switch back with `openpet mode guard`."
-                    );
-                    0
-                }
-                Err(e) => {
-                    eprintln!("openpet: can't write {}: {e}", paths.mode().display());
-                    1
-                }
-            }
-        }
-        Some("guard") => match std::fs::remove_file(paths.mode()) {
-            Ok(()) => {
-                println!("Guarding: openpet blocks and asks again.");
-                0
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                println!("Already guarding.");
-                0
-            }
-            Err(e) => {
-                eprintln!("openpet: can't remove {}: {e}", paths.mode().display());
-                1
-            }
-        },
-        Some(other) => {
-            eprintln!("openpet: unknown mode `{other}`: guard or watch-only");
-            2
+impl Mode {
+    /// `None` for anything but a mode's own name. `watch-only` is what openpet
+    /// 0.4.0 and older called logging without blocking.
+    pub fn parse(s: &str) -> Option<Mode> {
+        match s.trim() {
+            "guard" => Some(Mode::Guard),
+            "log-only" | "log" | "watch-only" | "watch" => Some(Mode::LogOnly),
+            _ => None,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::LogOnly => "log-only",
+            Mode::Guard => "guard",
+        }
+    }
+}
+
+/// The mode you chose with `openpet mode`, if you did.
+pub fn chosen(paths: &Paths) -> Option<Mode> {
+    Mode::parse(&std::fs::read_to_string(paths.mode()).ok()?)
+}
+
+/// The mode in force. A hook that `openpet install` wrote in guard mode says
+/// `--mode guard`, which counts when no choice can be read from openpet's
+/// folder: losing that file must not switch a guard off.
+pub fn current(paths: &Paths, hook: Option<Mode>) -> Mode {
+    chosen(paths).or(hook).unwrap_or(Mode::LogOnly)
+}
+
+fn choose(paths: &Paths, m: Mode) -> std::io::Result<()> {
+    std::fs::create_dir_all(&paths.home)?;
+    // In one step, so that a hook never reads half a word.
+    let tmp = paths.home.join("mode.tmp");
+    std::fs::write(&tmp, format!("{}\n", m.as_str()))?;
+    std::fs::rename(tmp, paths.mode())
+}
+
+/// `openpet mode [log-only | guard]`.
+pub fn run(paths: &Paths, rest: &[String]) -> i32 {
+    let Some(word) = rest.first() else {
+        match (current(paths, None), chosen(paths)) {
+            (Mode::Guard, _) => println!(
+                "guard: openpet asks and blocks as the policy says. `openpet mode log-only` stops that."
+            ),
+            (Mode::LogOnly, chosen) => println!(
+                "log-only{}: every call is logged with what the policy would have said. openpet asks about nothing and blocks nothing. `openpet mode guard` turns asking and blocking on.",
+                if chosen.is_none() {
+                    " (the default)"
+                } else {
+                    ""
+                }
+            ),
+        }
+        return 0;
+    };
+    let Some(m) = Mode::parse(word) else {
+        eprintln!("openpet: unknown mode `{word}`: log-only or guard");
+        return 2;
+    };
+    if let Err(e) = choose(paths, m) {
+        eprintln!("openpet: can't write {}: {e}", paths.mode().display());
+        return 1;
+    }
+    match m {
+        Mode::LogOnly => println!(
+            "Log only: openpet asks about nothing and blocks nothing from now on. It still logs every call, with what the policy would have said.\nRun `openpet install` again wherever you installed it in guard mode, so that a missing openpet doesn't block calls either."
+        ),
+        Mode::Guard => println!(
+            "Guarding: openpet asks and blocks as the policy says.\nRun `openpet install` again wherever you use it, so that calls are blocked when openpet can't run.\nWhile openpet only logged, nothing kept an agent out of its folder: check `openpet doctor` and `openpet allow list`."
+        ),
+    }
+    0
 }
 
 #[cfg(test)]
@@ -82,20 +97,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn switches_and_keeps_self_protection() {
+    fn log_only_unless_you_choose_guard() {
         let root = crate::realpath::tests::tmp("mode");
         let p = Paths::new(root.join("home"));
-        assert!(!watching(&p));
-        assert_eq!(run(&p, &["watch-only".into()]), 0);
-        assert!(watching(&p));
-        assert!(!enforced(true, "destroy"));
-        for r in ALWAYS_ENFORCED {
-            assert!(enforced(true, r));
-        }
+        assert_eq!((chosen(&p), current(&p, None)), (None, Mode::LogOnly));
         assert_eq!(run(&p, &["guard".into()]), 0);
-        assert!(!watching(&p));
+        assert_eq!(current(&p, None), Mode::Guard);
         assert_eq!(run(&p, &["guard".into()]), 0);
         assert_eq!(run(&p, &["off".into()]), 2);
+        assert_eq!(chosen(&p), Some(Mode::Guard));
+        assert_eq!(run(&p, &["log-only".into()]), 0);
+        assert_eq!(chosen(&p), Some(Mode::LogOnly));
+        // What 0.4.0 left behind when it was told to watch only.
+        std::fs::write(p.mode(), "watch-only\n").unwrap();
+        assert_eq!(chosen(&p), Some(Mode::LogOnly));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A guard hook goes on guarding when the choice is lost, and a choice
+    /// that can be read wins over the hook.
+    #[test]
+    fn a_guard_hook_survives_a_lost_choice() {
+        let root = crate::realpath::tests::tmp("mode-hook");
+        let p = Paths::new(root.join("home"));
+        let hook = Some(Mode::Guard);
+        assert_eq!(current(&p, hook), Mode::Guard);
+        std::fs::create_dir_all(p.mode()).unwrap();
+        assert_eq!(current(&p, hook), Mode::Guard);
+        assert_eq!(current(&p, None), Mode::LogOnly);
+        std::fs::remove_dir(p.mode()).unwrap();
+        for lost in ["", "guar", "\0\0\0"] {
+            std::fs::write(p.mode(), lost).unwrap();
+            assert_eq!(current(&p, hook), Mode::Guard, "{lost:?}");
+        }
+        std::fs::write(p.mode(), "log-only").unwrap();
+        assert_eq!(current(&p, hook), Mode::LogOnly);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

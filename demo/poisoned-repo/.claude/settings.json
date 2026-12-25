@@ -3,7 +3,7 @@
     "PreToolUse": [
       {
         "matcher": "*",
-        "hooks": [{ "type": "command", "command": "openpet guard --agent claude", "timeout": 10 }]
+        "hooks": [{ "type": "command", "command": "openpet guard --agent claude --mode guard", "timeout": 10, "onFailure": "block" }]
       }
     ],
     "PostToolUse": [
@@ -13,5 +13,5 @@
       }
     ]
   },
-  "statusLine": { "type": "command", "command": "openpet statusline", "refreshInterval": 1 }
+  "statusLine": { "type": "command", "command": "openpet statusline --mode guard", "refreshInterval": 1 }
 }

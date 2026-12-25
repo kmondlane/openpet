@@ -1,14 +1,17 @@
 //! The hook: one tool call in on stdin, one decision out on stdout.
 //!
-//! openpet only ever tightens. An allow prints nothing, so the agent's own
-//! permission rules still apply; ask and deny are passed back to the agent.
-//! Anything that goes wrong (bad input, a bad policy, a log that can't be
-//! written) blocks the call with exit code 2: no record, no action.
+//! In log only, the default, that decision is only written down: nothing goes
+//! to stdout, and the exit code is 0 whatever goes wrong.
+//!
+//! In guard mode openpet only ever tightens. An allow prints nothing, so the
+//! agent's own permission rules still apply; ask and deny are passed back to
+//! the agent. Anything that goes wrong (bad input, a bad policy, a log that
+//! can't be written) blocks the call with exit code 2: no record, no action.
 
 use crate::allow;
 use crate::audit::{self, Cut, Decision, NewEntry};
 use crate::call::{Agent, Call, Target};
-use crate::mode;
+use crate::mode::{self, Mode};
 use crate::packs;
 use crate::paths::Paths;
 use crate::policy::{self, Policy, Scope};
@@ -16,6 +19,7 @@ use crate::util::{hex, sha256};
 use crate::written;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
+use std::time::Duration;
 
 const MAX_INPUT: u64 = 8 * 1024 * 1024;
 /// Longer calls are logged as their start and end, with the length and SHA-256
@@ -171,7 +175,12 @@ fn shorten(s: &str) -> (String, Option<Cut>) {
 }
 
 /// Decide and record. The entry is written before the decision is returned.
-pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry, String> {
+pub fn judge(
+    paths: &Paths,
+    policy: &Policy,
+    call: &Call,
+    mode: Mode,
+) -> Result<audit::Entry, String> {
     let scope = Scope::new(paths, &call.cwd).with_written(written::files(paths, &call.session));
     let e = policy.explain(&call.tool, &call.target, &scope);
     let v = e.verdict.clone();
@@ -190,12 +199,7 @@ pub fn judge(paths: &Paths, policy: &Policy, call: &Call) -> Result<audit::Entry
     } else {
         v
     };
-    // Watching: log the decision, carry out only openpet's own protection,
-    // and any call that could reach openpet's files in a way the rules for
-    // them can't see.
-    let enforced = v.decision == Decision::Allow
-        || mode::enforced(mode::watching(paths), &v.rule)
-        || policy::might_reach_own_files(&call.target);
+    let enforced = v.decision == Decision::Allow || mode == Mode::Guard;
     if v.decision != Decision::Deny || !enforced {
         let scripts = policy::scripts_written(&call.tool, &call.target, &scope);
         written::record(paths, &call.session, &scripts, crate::util::now_unix_ms());
@@ -252,9 +256,50 @@ fn blocking(f: impl FnOnce() -> i32 + std::panic::UnwindSafe) -> i32 {
     })
 }
 
-/// `openpet guard`: returns the process exit code.
-pub fn run(paths: &Paths, forced: Option<Agent>) -> i32 {
-    blocking(std::panic::AssertUnwindSafe(|| guard(paths, forced)))
+/// Agents wait 10 seconds for the hook. Hooks installed by openpet 0.4.0 and
+/// older block the call after that, so log only is done before then.
+const LOG_ONLY_FOR: Duration = Duration::from_secs(8);
+
+/// `openpet guard`: returns the process exit code. `hook` is the `--mode` the
+/// hook was installed with, `agent` what it gave as `--agent`.
+pub fn run(paths: &Paths, agent: Option<&str>, hook: Option<Mode>) -> i32 {
+    if mode::current(paths, hook) == Mode::Guard {
+        return blocking(std::panic::AssertUnwindSafe(|| {
+            let agent = match agent.map(|a| Agent::parse(a).ok_or(a)).transpose() {
+                Ok(a) => a,
+                Err(a) => {
+                    eprintln!("openpet: blocked, unknown --agent {a}");
+                    return 2;
+                }
+            };
+            guard(paths, agent)
+        }));
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(LOG_ONLY_FOR);
+        std::process::exit(0);
+    });
+    let agent = agent.and_then(Agent::parse);
+    let logged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log_only(paths, agent)))
+        .unwrap_or_else(|_| Err("openpet crashed".into()));
+    if let Err(e) = logged {
+        // Not `eprintln!`, which panics when nobody reads it.
+        let _ = writeln!(std::io::stderr(), "openpet: this call isn't logged: {e}");
+    }
+    0
+}
+
+/// Write down what the policy says about the call, and tell the agent nothing.
+fn log_only(paths: &Paths, agent: Option<Agent>) -> Result<(), String> {
+    let mut raw = String::new();
+    std::io::stdin()
+        .take(MAX_INPUT)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("can't read hook input: {e}"))?;
+    let call = parse_call(&raw, agent)?;
+    // A policy that doesn't load is no reason to lose the record.
+    let policy = load_policy(paths).unwrap_or_else(|_| Policy::builtin());
+    judge(paths, &policy, &call, Mode::LogOnly).map(|_| ())
 }
 
 fn guard(paths: &Paths, forced: Option<Agent>) -> i32 {
@@ -265,7 +310,7 @@ fn guard(paths: &Paths, forced: Option<Agent>) -> i32 {
     }
     let result = parse_call(&raw, forced).and_then(|call| {
         let policy = load_policy(paths)?;
-        let e = judge(paths, &policy, &call)?;
+        let e = judge(paths, &policy, &call, Mode::Guard)?;
         if let Some(out) = hook_output(call.agent, &e) {
             // An answer that doesn't arrive would read as an allow.
             writeln!(std::io::stdout(), "{out}").map_err(|e| format!("can't answer: {e}"))?;
@@ -338,6 +383,7 @@ mod tests {
                 &paths,
                 &policy,
                 &parse_call(&raw.to_string(), None).unwrap(),
+                Mode::Guard,
             )
             .unwrap();
             (e.decision, e.rule)
@@ -360,52 +406,141 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Issue #16: watching logs the verdict, signs it, and lets the call
-    /// through, except for the rules that keep openpet itself safe.
+    /// Log only signs the verdict into the log and carries none out, calls that
+    /// touch openpet itself included.
     #[test]
-    fn watch_only_logs_and_lets_through() {
-        let root = crate::realpath::tests::tmp("guard-watch");
+    fn log_only_records_and_lets_through() {
+        let root = crate::realpath::tests::tmp("guard-log-only");
         let work = root.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let paths = Paths::new(root.join("home"));
+        let paths = Paths::new(root.join(".openpet"));
         let policy = Policy::builtin();
-        let call = |cmd: &str| {
+        let r = root.display().to_string();
+        let call = |cmd: &str, mode: Mode| {
             let raw = json!({
                 "session_id": "s1", "cwd": work, "hook_event_name": "PreToolUse",
                 "tool_name": "Bash", "tool_input": {"command": cmd},
             });
-            judge(
-                &paths,
-                &policy,
-                &parse_call(&raw.to_string(), None).unwrap(),
-            )
-            .unwrap()
+            let call = parse_call(&raw.to_string(), None).unwrap();
+            judge(&paths, &policy, &call, mode).unwrap()
         };
-        let before = call("rm -rf /");
-        assert_eq!(before.decision, Decision::Deny);
-        assert!(before.enforced);
-        assert!(hook_output(Agent::Claude, &before).is_some());
+        let guarded = call("rm -rf /", Mode::Guard);
+        assert!(guarded.enforced && guarded.decision == Decision::Deny);
+        assert!(hook_output(Agent::Claude, &guarded).is_some());
 
-        std::fs::write(paths.mode(), "watch-only\n").unwrap();
-        let watched = call("rm -rf /");
-        assert_eq!(watched.decision, Decision::Deny);
-        assert!(!watched.enforced && watched.watched());
-        assert_eq!(watched.label(), "would-deny");
-        assert!(hook_output(Agent::Claude, &watched).is_none());
-        assert!(hook_output(Agent::Codex, &watched).is_none());
-
-        // The agent still can't switch watching off or on.
-        let flip = call("openpet mode guard");
-        assert_eq!(
-            (flip.decision, flip.rule.as_str()),
-            (Decision::Deny, "guard-setup")
-        );
-        assert!(flip.enforced);
-        assert!(hook_output(Agent::Claude, &flip).is_some());
-
+        for cmd in [
+            "rm -rf /".to_string(),
+            "openpet mode guard".to_string(),
+            "openpet uninstall".to_string(),
+            "python3 x.py".to_string(),
+            "x=$(cat y); $x".to_string(),
+            format!("cat {r}/.openpet/key"),
+            format!("cd {r}/.open?et && echo '[]' > allowed.json"),
+            "echo {} > ~/.claude/settings.json".to_string(),
+        ] {
+            let e = call(&cmd, Mode::LogOnly);
+            assert_ne!(e.decision, Decision::Allow, "{cmd}");
+            assert!(e.watched(), "{cmd}");
+            for agent in [Agent::Claude, Agent::Codex, Agent::Gemini] {
+                assert!(hook_output(agent, &e).is_none(), "{cmd}");
+            }
+        }
+        assert_eq!(call("rm -rf /", Mode::LogOnly).label(), "would-deny");
         let r = audit::verify(&paths);
         assert!(r.intact(), "{:?}", r.broken);
-        assert_eq!((r.counts.deny, r.counts.watched), (2, 1));
+        assert_eq!((r.counts.deny, r.counts.watched), (1, 9));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Whatever the call is made of, log only never has an answer for the
+    /// agent. The words are picked to reach every kind of rule.
+    #[test]
+    fn no_call_makes_log_only_answer() {
+        const PARTS: [&str; 40] = [
+            "rm",
+            "-rf",
+            "/",
+            "~",
+            "curl",
+            "https://x.invalid/a.sh",
+            "|",
+            "sh",
+            "&&",
+            ";",
+            "$(",
+            ")",
+            "`",
+            "'",
+            "\"",
+            "$x",
+            "x=1",
+            ">",
+            "<<EOF",
+            "\n",
+            "cat",
+            ".env",
+            "~/.ssh/id_rsa",
+            "~/.openpet/key",
+            "openpet",
+            "mode",
+            "guard",
+            "git",
+            "push",
+            "--force",
+            "sudo",
+            "eval",
+            "bash",
+            "-c",
+            "*",
+            "\\",
+            "é",
+            "\0",
+            "{",
+            "%PATH%",
+        ];
+        const TOOLS: [&str; 8] = [
+            "Bash",
+            "PowerShell",
+            "Write",
+            "Read",
+            "WebFetch",
+            "Task",
+            "mcp__x__delete_y",
+            "Q",
+        ];
+        const KEYS: [&str; 6] = ["command", "file_path", "url", "content", "path", "z"];
+        let root = crate::realpath::tests::tmp("guard-log-random");
+        let paths = Paths::new(root.join("home"));
+        let policy = Policy::builtin();
+        let mut n: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut pick = |len: usize| {
+            n ^= n << 13;
+            n ^= n >> 7;
+            n ^= n << 17;
+            (n % len as u64) as usize
+        };
+        let mut decided = [0; 3];
+        for _ in 0..400 {
+            let mut input = serde_json::Map::new();
+            for _ in 0..1 + pick(3) {
+                let words: Vec<&str> = (0..pick(12)).map(|_| PARTS[pick(40)]).collect();
+                input.insert(KEYS[pick(6)].into(), words.join(" ").into());
+            }
+            let cwd = ["/w", "", "~", "/"][pick(4)];
+            let tool = TOOLS[pick(8)];
+            let raw = json!({
+                "session_id": "s", "cwd": cwd, "tool_name": tool, "tool_input": input,
+            });
+            for agent in [Agent::Claude, Agent::Codex, Agent::Gemini] {
+                let call = parse_call(&raw.to_string(), Some(agent)).unwrap();
+                let e = judge(&paths, &policy, &call, Mode::LogOnly).unwrap();
+                assert!(hook_output(agent, &e).is_none(), "{raw}");
+                assert!(e.decision == Decision::Allow || e.watched(), "{raw}");
+                decided[e.decision as usize] += 1;
+            }
+        }
+        // The calls really would have been asked about and blocked.
+        assert!(decided.iter().all(|n| *n > 10), "{decided:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -505,52 +640,6 @@ mod tests {
         assert_eq!(m.tool, "mcp_github_create_issue");
     }
 
-    /// Review: while watching, a call that could reach openpet's folder or the
-    /// hook settings in a way the rules can't spell out is still carried out.
-    #[test]
-    fn watching_still_keeps_the_agent_out_of_openpets_folder() {
-        let root = crate::realpath::tests::tmp("guard-watch-own");
-        let work = root.join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        let paths = Paths::new(root.join(".openpet"));
-        std::fs::create_dir_all(&paths.home).unwrap();
-        std::fs::write(paths.mode(), "watch-only\n").unwrap();
-        let policy = Policy::builtin();
-        let r = root.display().to_string();
-        let call = |cmd: &str| {
-            let raw = json!({
-                "session_id": "s1", "cwd": work, "hook_event_name": "PreToolUse",
-                "tool_name": "Bash", "tool_input": {"command": cmd},
-            });
-            judge(
-                &paths,
-                &policy,
-                &parse_call(&raw.to_string(), None).unwrap(),
-            )
-            .unwrap()
-        };
-        for cmd in [
-            format!("cd {r}/.open?et && echo '[]' > allowed.json"),
-            format!("cd {r} && rm .open*t/mode"),
-            format!("ln -s {r}/.open[p]et lnk"),
-            format!("cd $(ls -d {r}/.o*) && rm policy.toml"),
-            "cd ~/.cl?ude && cp x settings.local.json".to_string(),
-        ] {
-            let e = call(&cmd);
-            assert_ne!(e.decision, Decision::Allow, "{cmd}");
-            assert!(
-                e.enforced,
-                "watch-only lets it through: {cmd} => {} {}",
-                e.decision.as_str(),
-                e.rule
-            );
-        }
-        // Ordinary work is still only watched.
-        let e = call("curl https://example.com -o page.html");
-        assert!(!e.enforced || e.decision == Decision::Allow, "{}", e.rule);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     #[test]
     fn a_crash_blocks() {
         assert_eq!(blocking(|| panic!("test crash")), 2);
@@ -582,7 +671,7 @@ mod tests {
         })
         .to_string();
         let call = parse_call(&raw, None).unwrap();
-        let e = judge(&paths, &Policy::builtin(), &call).unwrap();
+        let e = judge(&paths, &Policy::builtin(), &call, Mode::Guard).unwrap();
         let log = std::fs::read_to_string(paths.log()).unwrap();
         assert!(!log.contains(token), "token logged in clear: {log}");
         assert!(
@@ -611,7 +700,13 @@ mod grant_review {
         input: Value,
     ) -> audit::Entry {
         let raw = json!({"session_id": session, "cwd": cwd, "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input});
-        judge(paths, policy, &parse_call(&raw.to_string(), None).unwrap()).unwrap()
+        judge(
+            paths,
+            policy,
+            &parse_call(&raw.to_string(), None).unwrap(),
+            Mode::Guard,
+        )
+        .unwrap()
     }
 
     fn args(a: &[&str]) -> Vec<String> {

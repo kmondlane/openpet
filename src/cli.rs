@@ -39,7 +39,7 @@ impl Group {
     fn title(self) -> &'static str {
         match self {
             Group::Start => "START HERE (these only read; nothing is installed or changed)",
-            Group::Guard => "GUARD YOUR AGENT",
+            Group::Guard => "LOG WHAT YOUR AGENT DOES (and stop it, in guard mode)",
             Group::Log => "THE LOG",
             Group::Pet => "YOUR PET",
             Group::Hooks => "RUN BY YOUR AGENT'S HOOKS (you don't need to run these)",
@@ -78,7 +78,7 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd {
         names: &["scan"],
         usage: &["scan [DIR]"],
-        about: "What an agent started in DIR would load and run: hooks, status\nline, MCP servers, skills, hidden instructions. Exit 1 if\nanything runs around the guard",
+        about: "What an agent started in DIR would load and run: hooks, status\nline, MCP servers, skills, hidden instructions. Exit 1 if\nanything runs without openpet seeing it",
         flags: &[],
         args: Args::Own,
         group: Group::Start,
@@ -86,7 +86,7 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd {
         names: &["demo"],
         usage: &["demo [--fast] [--no-tamper]"],
-        about: "Play a prompt-injected agent through the guard (its own folder;\nwatch it with `openpet watch --demo`)",
+        about: "Play a prompt-injected agent through guard mode (its own folder;\nwatch it with `openpet watch --demo`)",
         flags: &["--fast", "--no-tamper"],
         args: Args::None,
         group: Group::Start,
@@ -121,15 +121,15 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd {
         names: &["doctor"],
         usage: &["doctor [--dir DIR]"],
-        about: "Check the install: policy, log, pet, and which settings files\nrun openpet (reads only)",
+        about: "Check the install: mode, policy, log, pet, and which settings\nfiles run openpet (reads only)",
         flags: &["--dir DIR"],
         args: Args::None,
         group: Group::Guard,
     },
     Cmd {
         names: &["mode"],
-        usage: &["mode [guard | watch-only]"],
-        about: "Watch-only logs what openpet would decide and blocks nothing\n(it still guards its own files)",
+        usage: &["mode [log-only | guard]"],
+        about: "Log-only (the default) logs every call with what the policy\nwould have said, and never asks or blocks. Guard asks and blocks",
         flags: &[],
         args: Args::Own,
         group: Group::Guard,
@@ -145,7 +145,7 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd {
         names: &["allow"],
         usage: &["allow once|always [--tool T] CMD", "allow list | remove N"],
-        about: "Let a call that asks through, once (for 10 minutes) or always.\nA deny stays a deny. `list` and `remove` manage the always list",
+        about: "For guard mode: let a call through that asks, for 10 minutes or always.\nA deny stays a deny. `list` and `remove` manage the always list",
         flags: &[],
         args: Args::Own,
         group: Group::Guard,
@@ -220,7 +220,7 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd {
         names: &["off", "on"],
         usage: &["off | on"],
-        about: "Hide or show the pet (the guard keeps running)",
+        about: "Hide or show the pet (openpet keeps logging)",
         flags: &[],
         args: Args::None,
         group: Group::Pet,
@@ -235,8 +235,8 @@ pub const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         names: &["guard"],
-        usage: &["guard [--agent claude|codex|gemini]"],
-        about: "PreToolUse hook: reads the call on stdin, decides, records it,\nanswers the agent",
+        usage: &["guard [--agent claude|codex|gemini] [--mode guard]"],
+        about: "PreToolUse hook: reads the call on stdin, judges it, logs it and,\nin guard mode, answers the agent",
         flags: &[],
         args: Args::Own,
         group: Group::Hooks,
@@ -302,7 +302,7 @@ pub fn help() -> String {
     out.push('\n');
     out.push_str(GLOBAL_OPTIONS);
     out.push_str(
-        "\nNew here? Run `openpet replay` to see what the guard would have done in\nyour own recent sessions, then `openpet install` in a project.\n",
+        "\nNew here? Run `openpet replay` to see what the policy would have said about\nyour own recent sessions, then `openpet install` in a project.\n",
     );
     out
 }

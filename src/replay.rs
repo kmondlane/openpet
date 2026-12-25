@@ -400,8 +400,8 @@ pub fn report(calls: &[Call], name: &str, s: &Scored, examples: bool) -> String 
         "  openpet explain \"COMMAND\"    why a call is allowed, asked about or blocked\n",
     );
     out.push_str("  openpet replay --packs git   what a rule pack would add (`openpet packs`)\n");
-    out.push_str("  openpet install              turn the guard on for this project\n");
-    out.push_str("  openpet mode watch-only      log what it would do first, block nothing\n");
+    out.push_str("  openpet install              log every call in this project; stops nothing\n");
+    out.push_str("  openpet mode guard           ask and block, as the table above shows\n");
     out
 }
 

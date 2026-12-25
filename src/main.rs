@@ -90,8 +90,13 @@ fn hooks(agent: &str, home: &Path) -> (String, String) {
             "# for .claude/settings.local.json, .claude/settings.json or ~/.claude/settings.json. `openpet install` does this for you."
         }
     };
-    let mut json =
-        serde_json::to_string_pretty(&install::wanted(a, &exe, Some(home))).expect("json");
+    let mut json = serde_json::to_string_pretty(&install::wanted(
+        a,
+        &exe,
+        Some(home),
+        mode::current(&Paths::new(home.to_path_buf()), None),
+    ))
+    .expect("json");
     json.push('\n');
     (hint.to_string(), json)
 }
@@ -127,7 +132,7 @@ fn count(entries: &[&audit::Entry]) -> audit::Counts {
 /// How much of the log the status line rereads each second: some 4,000 calls.
 const STATUSLINE_BYTES: u64 = 2 << 20;
 
-fn statusline(paths: &Paths) -> i32 {
+fn statusline(paths: &Paths, hook: Option<mode::Mode>) -> i32 {
     // Claude Code pipes its session JSON in. The pet uses only session_id, so
     // the counts and bubbles are about this session, not every session ever.
     let mut session = None;
@@ -166,32 +171,35 @@ fn statusline(paths: &Paths) -> i32 {
     let chain = if !r.intact() {
         "✗ log broken".to_string()
     } else if unguarded > 0 {
-        format!("⚠ {unguarded} unguarded")
+        format!("⚠ {unguarded} not logged")
     } else if r.partial {
         // Only the end of a long log was checked, so don't claim more.
         "✓ recent".to_string()
     } else {
         "✓".to_string()
     };
+    let log_only = mode::current(paths, hook) == mode::Mode::LogOnly;
     let watched = mine.iter().filter(|e| e.watched()).count();
     let mut summary = format!(
         "{chain} · {} ok · {} asked · {} blocked",
         counts.allow, counts.ask, counts.deny
     );
-    if mode::watching(paths) || watched > 0 {
-        let would_deny = mine
-            .iter()
-            .filter(|e| e.watched() && e.decision == audit::Decision::Deny)
-            .count();
+    let would_deny = mine
+        .iter()
+        .filter(|e| e.watched() && e.decision == audit::Decision::Deny)
+        .count();
+    let would = format!(
+        "{} would ask · {would_deny} would block",
+        watched - would_deny
+    );
+    if log_only {
+        // First, so that it is what a narrow terminal still shows.
         summary = format!(
-            "{}{summary} · {} would ask · {would_deny} would block",
-            if mode::watching(paths) {
-                "◉ watch-only · "
-            } else {
-                ""
-            },
-            watched - would_deny
+            "◉ log only, stops nothing · {chain} · {} logged · {would}",
+            mine.len()
         );
+    } else if watched > 0 {
+        summary = format!("{summary} · {would}");
     }
     let soul = companion::load_or_hatch(paths);
     let bones = companion::bones(&soul.seed);
@@ -261,7 +269,7 @@ fn pet_command(paths: &Paths, cmd: &str, rest: &[String]) -> i32 {
         "off" => {
             soul.hidden = true;
             format!(
-                "{name} is hidden from the status line. The guard still runs. `openpet on` brings it back."
+                "{name} is hidden from the status line. openpet still logs every call. `openpet on` brings it back."
             )
         }
         "on" => {
@@ -333,7 +341,10 @@ fn run_replay(paths: &Paths, rest: &[String]) -> i32 {
                 },
             ),
             Err(e) => {
-                eprintln!("openpet: {}", doctor::policy_problem(paths, &e));
+                eprintln!(
+                    "openpet: {}",
+                    doctor::policy_problem(paths, &e, mode::current(paths, None))
+                );
                 return 2;
             }
         },
@@ -380,7 +391,14 @@ fn main() {
         Ok(a) => a,
         Err(e) => {
             eprintln!("openpet: {e}");
-            std::process::exit(2);
+            // A hook that can't be read is no reason to stop a call, unless
+            // openpet is guarding.
+            let words: Vec<String> = std::env::args().skip(1).collect();
+            let hook = value(&words, "--mode").and_then(|m| mode::Mode::parse(&m));
+            let paths = Paths::new(paths::default_home());
+            let logs = words.first().is_some_and(|w| w == "guard")
+                && mode::current(&paths, hook) == mode::Mode::LogOnly;
+            std::process::exit(if logs { 0 } else { 2 });
         }
     };
     if args.cmd == "help" {
@@ -426,6 +444,8 @@ fn main() {
         }
         (None, false) => Paths::from_env(),
     };
+    // The mode a hook was installed with.
+    let hook_mode = value(&args.rest, "--mode").and_then(|m| mode::Mode::parse(&m));
     let code = match args.cmd.as_str() {
         "watch" => {
             if !std::io::stdout().is_terminal() {
@@ -443,19 +463,7 @@ fn main() {
                 }
             }
         }
-        "guard" => {
-            let agent = match value(&args.rest, "--agent") {
-                None => None,
-                Some(a) => match call::Agent::parse(&a) {
-                    Some(a) => Some(a),
-                    None => {
-                        eprintln!("openpet: blocked, unknown --agent {a}");
-                        std::process::exit(2);
-                    }
-                },
-            };
-            guard::run(&paths, agent)
-        }
+        "guard" => guard::run(&paths, value(&args.rest, "--agent").as_deref(), hook_mode),
         "export" => export::run(&paths, &args.rest),
         "verify" if value(&args.rest, "--export").is_some() => export::verify(
             &paths,
@@ -489,7 +497,7 @@ fn main() {
                 }
                 _ => {
                     let watched = if r.counts.watched > 0 {
-                        format!(", {} only watched", r.counts.watched)
+                        format!(", {} let through and only logged", r.counts.watched)
                     } else {
                         String::new()
                     };
@@ -510,7 +518,7 @@ fn main() {
             flag(&args.rest, "--fast"),
             !flag(&args.rest, "--no-tamper"),
         ),
-        "statusline" => statusline(&paths),
+        "statusline" => statusline(&paths, hook_mode),
         "card" | "pet" | "mute" | "unmute" | "off" | "on" | "rename" => {
             pet_command(&paths, &args.cmd, &args.rest)
         }
@@ -555,7 +563,10 @@ fn main() {
             Ok(p) if args.cmd == "explain" => allow::explain(&paths, &p, &args.rest),
             Ok(p) => allow::run(&paths, &p, &args.rest),
             Err(e) => {
-                eprintln!("openpet: {}", doctor::policy_problem(&paths, &e));
+                eprintln!(
+                    "openpet: {}",
+                    doctor::policy_problem(&paths, &e, mode::current(&paths, None))
+                );
                 2
             }
         },
