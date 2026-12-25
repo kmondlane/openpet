@@ -21,11 +21,37 @@ the new allow rules.
   `--version` of common tools.
 - `git add` with files named one by one, and `mkdir`, inside the workspace.
 - The agent's own to-do list, its background commands and its questions to you.
+- Bash lines that set variables to plain text, loop over known words with `for`,
+  use `*` and `?`, escape characters or hold comments. openpet writes out what
+  bash would run and checks every command of it. `$(…)`, `while`, `if` and other
+  variables still ask.
+- `grep -r` and `git grep`, once openpet has looked through the folder and found
+  no file with a protected name, such as `.env`. A folder with more than 8,000
+  entries asks, unless `--include` only takes source files.
+- `sed` and `awk` scripts that only print or change the text passing through, and
+  `sleep`, `test`, `seq`, `printf` and checksums.
+- Files anywhere in the git repository around the agent's folder, which moves
+  with its `cd`. Not when that repository holds your home folder.
+- More of the agent's own tools: `StructuredOutput`, `ReadNotifications`,
+  `ListAgents` and `SubagentHandback`.
 
 ### Now asks
 
+- In PowerShell, a program given a word with a `"` inside, or one with a space
+  that ends in `\`. Windows PowerShell passes it on as several words, so
+  `cargo test 'x" --config "evil'` could add an option.
+- On Windows, a shell path such as `/tmp/x` or `/proc/self/environ`. openpet took
+  it for a place on the drive, so an agent working in the top folder of a drive
+  (`C:\`) could read it without asking. Git Bash reads it from its own folders.
+  Git Bash's `/c/code` still counts as `C:\code`, and in PowerShell it now asks.
+- On Windows, a shell path with `..` after a folder name, such as
+  `link/../notes.txt`, or in front when the agent's own folder is a link. Git
+  Bash's programs and the others can disagree about where those lead.
+- A line that takes too long to look into: more than about 4,000 words that may
+  name files, or 3 seconds.
 - `git` in a folder that only looks like the inside of a repository, or whose
-  `.git` file points at one: git runs programs that its config names.
+  `.git` points at settings kept elsewhere: git runs programs that its config
+  names.
 - `rg` in a hidden folder named on the line, such as `rg key .aws`: it reads
   hidden files there. Also `rg` where an ignore file has a line such as `!.env`.
 - PowerShell paths on another drive, such as `cat env:TOKEN`, on every system, and
@@ -34,11 +60,15 @@ the new allow rules.
 
 ### Also
 
-- `openpet replay --top N` counts what asked, by command and tool name only.
+- `openpet replay --top N` counts what asked, by command and tool name only, and
+  what kept each call from being allowed.
+- `folders = ["~/code"]` in a policy adds folders to the workspace. Off until you
+  set it.
 - `openpet install` and `openpet doctor` warn when the guard runs from a `target`
   build folder.
-- In a policy, `flags` takes `#` and `*` at the end, `values` lists options that
-  take the next word, and `args = "lines"` is for `sed -n`.
+- In a policy, `flags` takes `#` and `*` at the end, `letters` lists
+  options that can be written together, `values` lists options that take the next
+  word, and `args` can be `"sed"` or `"awk"`.
 
 ## 0.4.0
 

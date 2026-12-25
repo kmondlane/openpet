@@ -247,13 +247,23 @@ reopen what a deny closes. A broken policy file blocks every call until fixed.
 
 Without asking, the built-in policy allows reading and editing files that are
 really inside the workspace (links are followed) and a list of exact commands
-that read, build or test, such as `git status` and `cargo test`. A line of them
-joined with `;`, `&&` or `|` is allowed too, also after one `cd` into the
-workspace. One command that isn't listed makes the whole line ask, and so does a
-file it writes, a variable or an option that isn't listed. Committing, pushing,
-installing and reaching the network always ask. Run `openpet replay` to see what
+that read, build or test, such as `git status` and `cargo test`. The workspace is
+the folder the agent works in and the git repository around it. A line of listed
+commands joined with `;`, `&&` or `|` is allowed too, also after one `cd` into the
+workspace, and in bash with plain variables, `for` loops and wildcards, which
+openpet fills in before it decides. One command that isn't listed makes the whole
+line ask, and so does a file it writes, `$(…)` or an option that isn't listed.
+Committing, pushing, installing and reaching the network always ask. Run `openpet replay` to see what
 that means for your own sessions, and `openpet replay --top 20` for the commands
-that ask most, by name only.
+that ask most and what kept them from being allowed, by name only.
+
+If your agent works across several projects, list the folder that holds them at
+the top of your policy. It can then read and edit in there without asking, apart
+from what a rule asks about or denies:
+
+```toml
+folders = ["~/code"]
+```
 
 ### Watch before you block
 
