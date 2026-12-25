@@ -70,7 +70,7 @@ pub fn load_or_hatch(p: &Paths) -> Soul {
 }
 
 pub fn save_soul(p: &Paths, s: &Soul) -> std::io::Result<()> {
-    std::fs::create_dir_all(&p.home)?;
+    crate::paths::make_private_dir(&p.home)?;
     let tmp = p.home.join("pet.json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(s).unwrap_or_default())?;
     std::fs::rename(tmp, soul_path(p))

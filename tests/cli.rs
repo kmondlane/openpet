@@ -193,3 +193,190 @@ fn doctor_on_a_fresh_machine_points_at_the_next_step() {
     assert!(out.contains("Run `openpet install` there"), "{out}");
     assert!(out.contains("`openpet replay`"), "{out}");
 }
+
+/// What the README promises: install, twice, then uninstall, twice, leaves the
+/// project as it was, and openpet's own folder is the only thing left.
+#[test]
+fn install_then_uninstall_leaves_the_project_as_it_was() {
+    let d = sandbox("roundtrip");
+    let settings = d.join("proj/.claude/settings.local.json");
+    std::fs::create_dir(d.join("proj")).unwrap();
+    let run = |args: &[&str]| {
+        let o = openpet(&d, &[args, &["--dir", "proj"]].concat());
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", text(&o).1);
+        text(&o)
+    };
+    run(&["install"]);
+    let first = std::fs::read_to_string(&settings).unwrap();
+    assert!(run(&["install"]).0.contains("already up to date"));
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), first);
+    assert!(run(&["doctor"]).0.contains("guard, reactions, pet"));
+    assert!(run(&["uninstall"]).0.contains("removed"));
+    assert_eq!(std::fs::read_dir(d.join("proj")).unwrap().count(), 0);
+    assert!(run(&["uninstall"]).0.contains("not there"));
+    assert!(run(&["doctor"]).0.contains("isn't hooked into"));
+    let left: Vec<_> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n != "proj")
+        .collect();
+    assert_eq!(left, [".openpet"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A settings file that was there first, with someone else's hooks and status
+/// line, comes back with the same settings in the same order. That holds even
+/// when openpet's hook was moved into a group with theirs.
+#[test]
+fn uninstall_takes_out_only_openpets_entries() {
+    let d = sandbox("shared");
+    let p = d.join(".claude/settings.json");
+    std::fs::create_dir(d.join(".claude")).unwrap();
+    let mine = r#"{
+  "statusLine": {
+    "type": "command",
+    "command": "npx ccstatusline"
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "my-linter"
+          },
+          {
+            "type": "command",
+            "command": "openpet guard && my-own-check"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "say done"
+          }
+        ]
+      }
+    ]
+  },
+  "model": "opus",
+  "env": {
+    "A": "1"
+  }
+}
+"#;
+    std::fs::write(&p, mine).unwrap();
+    let run = |cmd: &str| {
+        let o = openpet(&d, &[cmd, "--project"]);
+        assert_eq!(o.status.code(), Some(0), "{cmd}: {}", text(&o).1);
+    };
+    run("install");
+    assert_ne!(std::fs::read_to_string(&p).unwrap(), mine);
+    run("uninstall");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
+
+    let ours = r#"{
+            "type": "command",
+            "command": "openpet guard --agent claude"
+          },
+          "#;
+    let first = mine.find("{\n            \"type\"").unwrap();
+    let mixed = format!("{}{ours}{}", &mine[..first], &mine[first..]);
+    std::fs::write(&p, mixed).unwrap();
+    run("uninstall");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A settings file openpet can't read as settings is never changed, not even to
+/// take openpet's own hooks out of it, and the exit code says so.
+#[test]
+fn a_file_openpet_cant_parse_is_never_changed() {
+    let d = sandbox("malformed");
+    let p = d.join(".claude/settings.local.json");
+    std::fs::create_dir(d.join(".claude")).unwrap();
+    let hook =
+        r#""hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"openpet guard"}]}]}"#;
+    let cases: [Vec<u8>; 6] = [
+        format!("// mine\n{{{hook}}}").into(),
+        format!("{{{hook},}}").into(),
+        format!("{{{hook}").into(),
+        format!("[{{{hook}}}]").into(),
+        format!("\u{feff}{{{hook}}}").into(),
+        [format!("{{{hook}}}").as_bytes(), &[0xff]].concat(),
+    ];
+    for bytes in &cases {
+        std::fs::write(&p, bytes).unwrap();
+        for cmd in ["uninstall", "install"] {
+            let o = openpet(&d, &[cmd]);
+            let shown = String::from_utf8_lossy(bytes);
+            assert_eq!(o.status.code(), Some(1), "{cmd}: {shown}");
+            assert_eq!(&std::fs::read(&p).unwrap(), bytes, "{cmd}: {shown}");
+        }
+    }
+    assert_eq!(std::fs::read_dir(d.join(".claude")).unwrap().count(), 1);
+    assert!(!d.join(".openpet/backups").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `--home` picks where the old settings are copied to, as it does the rest.
+#[test]
+fn backups_follow_home() {
+    let d = sandbox("backups");
+    std::fs::create_dir(d.join(".claude")).unwrap();
+    std::fs::write(d.join(".claude/settings.local.json"), "{\"a\":1}").unwrap();
+    let o = openpet(&d, &["install", "--home", "elsewhere"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o).1);
+    assert_eq!(
+        std::fs::read_dir(d.join("elsewhere/backups"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert!(!d.join(".openpet").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Whatever makes openpet's folder first, only you can read it.
+#[cfg(unix)]
+#[test]
+fn openpets_folder_is_private_from_the_start() {
+    use std::os::unix::fs::PermissionsExt;
+    for args in [
+        &["mode", "watch-only"][..],
+        &["card"],
+        &["packs", "enable", "git"],
+        &["allow", "always", "npm run dev"],
+    ] {
+        let d = sandbox("private");
+        let o = openpet(&d, args);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", text(&o).1);
+        let mode = std::fs::metadata(d.join(".openpet"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{args:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The demo has a crate of its own, so `cargo install --git` without a name
+/// stops with "multiple packages with binaries found".
+#[test]
+fn the_readme_names_the_package_to_install() {
+    let readme = include_str!("../README.md");
+    let lines: Vec<_> = readme
+        .lines()
+        .filter(|l| l.contains("cargo install --git"))
+        .collect();
+    assert!(!lines.is_empty());
+    for l in lines {
+        let cmd = l.trim().trim_matches('`');
+        assert!(cmd.ends_with(" openpet"), "{l}");
+    }
+}

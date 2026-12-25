@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+Fixes to installing and removing openpet.
+
+- The README's `cargo install --git` command works. It has to name the package,
+  because the demo is a crate too; without `openpet` at the end, cargo stopped
+  with "multiple packages with binaries found".
+- `openpet uninstall` removes a settings file that held only openpet's entries,
+  and the folder if that leaves it empty, instead of leaving `{}` behind. The old
+  file is still copied to `~/.openpet/backups/`.
+- `openpet uninstall` leaves a file with nothing of openpet's in it exactly as it
+  is, and points to `openpet doctor`. Before, it re-indented the file. Your own
+  empty hook lists and the order of your settings are kept.
+- A settings file that is a link, say into a dotfiles folder, stays a link, and
+  the file it leads to is changed. Before, the link was replaced by a new file.
+- A settings file keeps its permissions, and the copies in `~/.openpet/backups/`
+  are readable by you alone (macOS and Linux). So is `~/.openpet`, whichever
+  command makes it first. A folder that's already there isn't changed:
+  `chmod -R go= ~/.openpet` does that.
+- With `--home DIR`, the copies of your old settings go there too.
+- The temporary file openpet writes next to a settings file is always a new one.
+- The README says where your old status line is after `--replace-statusline`.
+
 ## 0.4.0
 
 Stricter blocking and a friendlier first run. Nothing to reinstall: the hooks

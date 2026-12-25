@@ -11,7 +11,7 @@
 //! All of this holds against someone without the key. Whoever can read the key
 //! can write a new history that checks out.
 
-use crate::paths::Paths;
+use crate::paths::{Paths, make_private_dir};
 use crate::util::{ct_eq, hex, hmac_sha256, now_unix_ms, rfc3339_ms};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -131,7 +131,7 @@ pub fn load_or_create_key(paths: &Paths) -> std::io::Result<Vec<u8>> {
             return Ok(s.as_bytes().to_vec());
         }
     }
-    make_home(paths)?;
+    make_private_dir(&paths.home)?;
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|e| std::io::Error::other(e.to_string()))?;
     let k = hex(&raw);
@@ -283,23 +283,8 @@ fn last_line(path: &Path) -> std::io::Result<Option<String>> {
         .map(str::to_string))
 }
 
-/// openpet's folder, made readable by you alone when openpet makes it. The
-/// log holds the commands the agent ran, and those can hold tokens.
-fn make_home(paths: &Paths) -> std::io::Result<()> {
-    if paths.home.is_dir() {
-        return Ok(());
-    }
-    fs::create_dir_all(&paths.home)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&paths.home, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
 /// New files are made readable by you alone, from the start.
-fn private(o: &mut OpenOptions) -> &mut OpenOptions {
+pub(crate) fn private(o: &mut OpenOptions) -> &mut OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -311,7 +296,7 @@ fn private(o: &mut OpenOptions) -> &mut OpenOptions {
 /// Append one entry. Fails if the current head can't be read, so the guard
 /// can fail closed: no record, no action.
 pub fn append(paths: &Paths, new: NewEntry) -> std::io::Result<Entry> {
-    make_home(paths)?;
+    make_private_dir(&paths.home)?;
     let _lock = Lock::take(&paths.lock())?;
     let key = load_or_create_key(paths)?;
     let log = paths.log();

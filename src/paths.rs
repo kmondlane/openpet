@@ -1,7 +1,7 @@
 //! Where openpet keeps its files. Everything lives under one folder that the
 //! default policy puts off-limits to the agent.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -21,6 +21,20 @@ pub fn openpet_home() -> PathBuf {
     std::env::var_os("OPENPET_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(default_home)
+}
+
+/// Make a folder, and any above it that are missing, readable by you alone. The
+/// log holds the commands the agent ran and backups hold your settings, and both
+/// can hold tokens. A folder that's already there keeps its permissions.
+pub fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
 }
 
 pub struct Paths {
