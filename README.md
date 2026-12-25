@@ -120,6 +120,10 @@ If the file isn't valid JSON, it stops and changes nothing. If you already have 
 status line, it keeps yours and tells you; add `--replace-statusline` to show the
 pet there instead.
 
+If a project's settings file, or the folder it's in, is a link, openpet follows it
+inside the project and leaves it alone if it leads anywhere else. Your own settings
+(`--user`) can be a link to any place, such as a dotfiles folder.
+
 | Where | Command | Who it covers |
 | --- | --- | --- |
 | `.claude/settings.local.json` | `openpet install` | You, in this project |
