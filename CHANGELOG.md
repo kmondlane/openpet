@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
-Fixes to installing and removing openpet.
+Fixes to installing and removing openpet (#45). The policy and the hooks are the
+same as in 0.4.0, so if the new binary replaces the old one in the same place,
+there's nothing to reinstall.
 
 - The README's `cargo install --git` command works. It has to name the package,
   because the demo is a crate too; without `openpet` at the end, cargo stopped
