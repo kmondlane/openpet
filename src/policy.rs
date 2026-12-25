@@ -544,7 +544,11 @@ impl Scope {
             return None;
         }
         let to = &*slashes(to, shell);
-        if to.starts_with(['-', '+']) || !literal(to, shell) || !is_spelled_out(to, from) {
+        if !same_place_for(to, shell)
+            || to.starts_with(['-', '+'])
+            || !literal(to, shell)
+            || !is_spelled_out(to, from)
+        {
             return None;
         }
         // With CDPATH set, bash may take a bare name from another folder.
@@ -591,6 +595,10 @@ impl Scope {
         if git && !git_folder_is_plain(&from) {
             return Err("in a folder that isn't an ordinary repository".into());
         }
+        // Finding out where a word leads takes the system a while.
+        for _ in 0..rest.len() * files::PER_WORD {
+            files::spend(&look.left).ok_or("too much to look at")?;
+        }
         // Wildcards become the files they stand for, as bash does it. One in
         // an option (`--include=*.ts`) only matches a file of that name.
         // The files come in an order that depends on the system, so none may be
@@ -606,10 +614,16 @@ impl Scope {
                 if found.iter().any(|f| f.starts_with('-')) {
                     return Err("a wildcard that takes in an option".into());
                 }
+                for _ in 0..found.len() * files::PER_WORD {
+                    files::spend(&look.left).ok_or("too much to look at")?;
+                }
                 filled.extend(found.into_iter().map(|f| (f, true)));
             }
         }
-        let place = |a: &str| resolve(&slashes(a, shell), &from);
+        let place = |a: &str| {
+            let a = slashes(a, shell);
+            resolve(&a, &from).filter(|_| same_place_for(&a, shell))
+        };
         // Protected by name, also when the name came from a wildcard, a loop
         // or a variable, where the deny rules may not see it.
         let shown = |a: &str| place(a).is_some_and(|p| (look.denied)(&self.below_root(&p)));
@@ -633,7 +647,8 @@ impl Scope {
                 }
                 _ => a,
             };
-            literal(a, shell) && self.inside(&slashes(a, shell), &from) && !shown(a)
+            let known = literal(a, shell) && place(a).is_some();
+            known && self.inside(&slashes(a, shell), &from) && !shown(a)
         };
         let named_file = |a: &str| {
             !a.contains(['*', '?', '[', ':'])
@@ -809,9 +824,32 @@ const WILD: &str = "** or a wildcard for very many files";
 /// Folders that hold what a build or an install made.
 const BUILT: [&str; 6] = ["node_modules", "target", "dist", "build", ".next", ".venv"];
 
-/// Whether a folder is the home folder or holds it.
+/// Whether a folder is the home folder or holds it. `dir` has to come from
+/// `resolve`. On Windows `HOME` and `USERPROFILE` can be two places, and both
+/// count. Without either, any folder might.
 fn holds_home(dir: &Path) -> bool {
-    resolve("~", Path::new("/")).is_none_or(|home| within(&home, dir))
+    let mut homes = ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .peekable();
+    homes.peek().is_none()
+        || homes.any(|home| {
+            home.to_str()
+                .and_then(|h| resolve(h, Path::new("/")))
+                .is_none_or(|home| within(&home, dir))
+        })
+}
+
+/// Whether a shell takes a path for the same place as openpet does. On Windows
+/// `/x` is a folder of Git's own for Git Bash (`/tmp`, `/proc`), and one on the
+/// current drive for PowerShell. Only Git Bash reads `/c/x` as `C:\x`.
+fn same_place_for(a: &str, shell: Shell) -> bool {
+    !cfg!(windows) || !a.starts_with(['/', '\\']) || {
+        let b = a.as_bytes();
+        shell == Shell::Bash
+            && b.get(1).is_some_and(u8::is_ascii_alphabetic)
+            && matches!(b.get(2), None | Some(b'/'))
+    }
 }
 
 /// The git repository `cwd` is in. An agent's folder moves with its `cd`, so
@@ -1716,7 +1754,14 @@ impl Policy {
             .and_then(|c| c.line.as_deref());
         let spellings = spellings(t, &places);
         let mut best: Option<&Rule> = None;
-        for (i, r) in self.rules.iter().enumerate() {
+        // The allows last: they may look at many files, and must not hold up a
+        // deny when an agent only waits so long for its hook.
+        let (allows, others): (Vec<_>, Vec<_>) = self
+            .rules
+            .iter()
+            .enumerate()
+            .partition(|(_, r)| r.decision == Decision::Allow);
+        for (i, r) in others.into_iter().chain(allows) {
             // Explaining looks at every rule; deciding skips what can't win.
             if seen.is_none() && best.is_some_and(|b| r.decision <= b.decision) {
                 continue;
@@ -1742,6 +1787,9 @@ impl Policy {
                     best = Some(r);
                 }
             }
+        }
+        if let Some(seen) = seen {
+            seen.sort_unstable();
         }
         match best {
             Some(r) => Verdict {
@@ -3154,7 +3202,6 @@ mod tests {
                 "ls && ls",
                 "ls | wc -l",
                 "cd src && git status",
-                "cd /home/kris/proj && cargo test 2>&1 | tail -20",
                 "cd src; ls; cat main.rs",
                 "git status --short; git log --oneline -5; git diff --stat",
                 "git log --format='%h %s' --since='2 days ago' | head -20",
@@ -3174,6 +3221,14 @@ mod tests {
                 "find . -name '*.rs' -o -name '*.toml' | head",
             ],
         );
+        // On Windows, Git Bash looks for that folder among Git's own.
+        let want = if cfg!(windows) {
+            Decision::Ask
+        } else {
+            Decision::Allow
+        };
+        let line = "cd /home/kris/proj && cargo test 2>&1 | tail -20";
+        assert_eq!(d("Bash", line).0, want);
         all(
             "PowerShell",
             Decision::Allow,
@@ -3628,7 +3683,9 @@ mod tests {
             let d = std::env::temp_dir().join(format!("openpet-ws-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
-            let ws = Ws(d.canonicalize().unwrap());
+            // Not `canonicalize`, which on Windows gives `\\?\C:\x`. No agent
+            // names its folder like that, and openpet asks about all of it.
+            let ws = Ws(resolve(d.to_str().unwrap(), Path::new("/")).unwrap());
             for f in files {
                 ws.write(f, "");
             }
@@ -3777,6 +3834,8 @@ mod tests {
                 "ok/.github/x",
                 "bad/deep/.env",
                 "keys/.aws/config",
+                "caps/.AWS/x",
+                "loud/.ENV",
                 "node_modules/p/.npmrc",
             ],
         )
@@ -3802,6 +3861,8 @@ mod tests {
                 "grep -r k bad",
                 "grep --recursive k bad",
                 "grep -r k keys",
+                "grep -r k caps",
+                "grep -r k loud",
                 "grep -r k ok bad",
                 "grep -r k node_modules",
                 "grep -r k",
@@ -3907,6 +3968,44 @@ mod tests {
         }
     }
 
+    /// Git Bash and PowerShell each read `/x` in their own way.
+    #[cfg(windows)]
+    #[test]
+    fn a_rooted_path_in_a_shell_is_not_a_place_on_the_drive() {
+        let ws = Ws::new("rooted", &["src/a.ts"]).repo();
+        let full = ws.0.join("src").to_str().unwrap().replace('\\', "/");
+        let git_bash = format!("/{}{}", &full[..1], &full[2..]);
+        for c in [
+            format!("cat {git_bash}/a.ts"),
+            format!("cat {full}/a.ts"),
+            format!("cd {git_bash} && cat a.ts"),
+            format!("ls {git_bash}/*.ts"),
+        ] {
+            ws.all("", Decision::Allow, &[&c]);
+        }
+        let pwsh = |c: &str| ws.from("", "PowerShell", json!({"command": c}));
+        assert_eq!(pwsh(&format!("cat {full}/a.ts")), Decision::Allow);
+        assert_eq!(pwsh(&format!("cat {git_bash}/a.ts")), Decision::Ask);
+        assert_eq!(pwsh(&format!("cd {git_bash}; ls")), Decision::Ask);
+        // An agent that works in the top folder of a drive.
+        for c in [
+            "cat /proc/self/environ",
+            "cat /tmp/x",
+            "ls /etc",
+            "cat /etc/*",
+            "cd /tmp && ls",
+            "git -C /tmp status",
+            "head -5 /cygdrive/c/x",
+            r"cat '\tmp\x'",
+            "cat /c/x",
+        ] {
+            for (tool, cwd) in [("Bash", r"W:\"), ("PowerShell", r"C:\")] {
+                let v = ruling(tool, json!({"command": c}), cwd, r"C:\h\.openpet").0;
+                assert_eq!(v, Decision::Ask, "{tool}: {c}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_reached_through_a_link_has_no_certain_parent() {
@@ -3924,8 +4023,9 @@ mod tests {
     #[test]
     fn a_repository_that_holds_the_home_folder_does_not_count() {
         let home = resolve("~", Path::new("/")).unwrap();
-        assert!(holds_home(&home));
-        assert!(holds_home(Path::new("/")));
+        for dir in home.ancestors() {
+            assert!(holds_home(dir), "{dir:?}");
+        }
         assert!(!holds_home(&home.join("code")));
     }
 
@@ -3949,7 +4049,9 @@ mod tests {
         assert_eq!(read(&also, "../also/.env"), Decision::Deny);
         assert_eq!(read(&also, "../else/c"), Decision::Ask);
         // Not a relative folder, and not the home folder or one above it.
-        for f in ["'../also'", "'~'", "'~/'", "'/'", "'~/..'"] {
+        let home = resolve("~", Path::new("/")).unwrap();
+        let disk = format!("'{}'", home.ancestors().last().unwrap().display());
+        for f in ["'../also'", "'~'", "'~/'", "'/'", "'~/..'", &disk] {
             assert_eq!(read(f, "../also/b"), Decision::Ask, "{f}");
         }
     }
@@ -4003,6 +4105,7 @@ mod tests {
         ] {
             assert_eq!(ws.from("", "Bash", json!({"command": c})), Decision::Ask);
         }
+        // Agents wait 10 seconds for the guard, and this build is a slow one.
         assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
 

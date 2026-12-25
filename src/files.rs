@@ -15,6 +15,8 @@ const MAX_MATCHES: usize = 500;
 const MAX_ENTRIES: usize = 8000;
 /// The same for a whole line, so that one can't keep the guard busy.
 pub const MAX_LOOKED_AT: usize = 40_000;
+/// What finding the place a word leads to counts for.
+pub const PER_WORD: usize = 10;
 
 /// Endings of files that hold source code or prose. Secrets live elsewhere.
 const CODE: [&str; 44] = [
@@ -62,6 +64,10 @@ fn pattern(part: &str) -> Option<Regex> {
 /// entries may be looked at for the whole line.
 pub fn expand(word: &str, from: &Path, left: &Cell<usize>) -> Option<Vec<String>> {
     if word.contains([STAR, STAR].iter().collect::<String>().as_str()) {
+        return None;
+    }
+    // A Windows program may take the `\` for a `/` and look in that folder.
+    if cfg!(windows) && word.contains('\\') {
         return None;
     }
     let mut found: Vec<String> = vec![String::new()];
@@ -114,7 +120,7 @@ pub fn expand(word: &str, from: &Path, left: &Cell<usize>) -> Option<Vec<String>
 }
 
 /// Count one more entry. `None` when the line has used up its share.
-fn spend(left: &Cell<usize>) -> Option<()> {
+pub fn spend(left: &Cell<usize>) -> Option<()> {
     left.set(left.get().checked_sub(1)?);
     Some(())
 }
@@ -193,7 +199,8 @@ fn look_through(
                 if name == ".git" || skip.contains(&name) {
                     continue;
                 }
-                if PRIVATE.contains(&name.as_str()) {
+                // Case doesn't count on Windows and macOS.
+                if PRIVATE.contains(&name.to_lowercase().as_str()) {
                     return false;
                 }
                 left.push((e.path(), path));
