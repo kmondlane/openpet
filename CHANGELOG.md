@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.2
+
+One change to how linked settings are handled (#47). The policy and the hooks are
+the same as in 0.4.1, so if the new binary replaces the old one in the same place,
+there's nothing to reinstall.
+
+- `openpet install` and `openpet uninstall` follow a link in a project's settings
+  only inside that project, whether the link is the file or the folder it's in.
+  If it leads anywhere else, they change nothing, say where it leads and exit
+  with 1. `--dry-run` says the same. Your own settings (`--user`) can still be a
+  link to any place, such as a dotfiles folder.
+
 ## 0.4.1
 
 Fixes to installing and removing openpet (#45, #46). The policy and the hooks are the

@@ -2,7 +2,7 @@
 //! Each test runs the real binary with its own empty home folders, so nothing
 //! on the machine that runs the tests is read or changed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn sandbox(name: &str) -> PathBuf {
@@ -36,6 +36,37 @@ fn text(o: &Output) -> (String, String) {
         String::from_utf8_lossy(&o.stdout).into_owned(),
         String::from_utf8_lossy(&o.stderr).into_owned(),
     )
+}
+
+/// Make `link` lead to the folder `to`. A junction on Windows, which needs no
+/// special rights.
+fn link_dir(to: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+/// Make `link` lead to the file `to`. False on a Windows machine that doesn't
+/// let this user make one; GitHub's do, so there it has to work.
+fn link_file(to: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(to, link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(to, link);
+    if cfg!(windows) && made.is_err() && std::env::var_os("CI").is_none() {
+        return false;
+    }
+    made.unwrap();
+    true
 }
 
 #[test]
@@ -322,6 +353,140 @@ fn a_file_openpet_cant_parse_is_never_changed() {
     assert_eq!(std::fs::read_dir(d.join(".claude")).unwrap().count(), 1);
     assert!(!d.join(".openpet/backups").exists());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Every settings file openpet writes in a project: the options, the folder and
+/// the file.
+const IN_PROJECT: [(&[&str], &str, &str); 4] = [
+    (&["claude", "--local"], ".claude", "settings.local.json"),
+    (&["claude", "--project"], ".claude", "settings.json"),
+    (&["codex", "--project"], ".codex", "hooks.json"),
+    (&["gemini", "--project"], ".gemini", "settings.json"),
+];
+
+/// Settings with something of the user's and something of openpet's in them, so
+/// that both install and uninstall have a change to make.
+const MIXED: &str =
+    r#"{"a":1,"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"openpet guard"}]}]}}"#;
+
+/// Settings linked from a project to a place outside it are left alone: the
+/// file, its folder and the link stay as they were, and no copy is made.
+#[test]
+fn project_settings_linked_elsewhere_are_left_alone() {
+    for (opts, folder, name) in IN_PROJECT {
+        for whole_folder in [true, false] {
+            for there in [Some(MIXED), Some(""), None] {
+                let d = sandbox("elsewhere");
+                let (proj, other) = (d.join("proj"), d.join("other"));
+                std::fs::create_dir_all(&proj).unwrap();
+                std::fs::create_dir_all(&other).unwrap();
+                if let Some(text) = there {
+                    std::fs::write(other.join(name), text).unwrap();
+                }
+                let link = if whole_folder {
+                    link_dir(&other, &proj.join(folder));
+                    proj.join(folder)
+                } else {
+                    std::fs::create_dir(proj.join(folder)).unwrap();
+                    let link = proj.join(folder).join(name);
+                    if !link_file(&other.join(name), &link) {
+                        continue;
+                    }
+                    link
+                };
+                for cmd in ["install", "uninstall"] {
+                    for more in [&["--dir", "proj", "--dry-run"][..], &["--dir", "proj"]] {
+                        let o = openpet(&d, &[&[cmd], opts, more].concat());
+                        let (out, err) = text(&o);
+                        let case = format!("{cmd} {opts:?} {more:?} {whole_folder} {there:?}");
+                        assert_eq!(o.status.code(), Some(1), "{case}: {out}{err}");
+                        assert!(err.contains("left it alone"), "{case}: {err}");
+                        assert!(link.is_symlink(), "{case}");
+                        let now = std::fs::read_to_string(other.join(name)).ok();
+                        assert_eq!(now.as_deref(), there, "{case}");
+                        assert!(!d.join(".openpet/backups").exists(), "{case}");
+                    }
+                }
+                let files = std::fs::read_dir(&other).unwrap().count();
+                assert_eq!(files, usize::from(there.is_some()));
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+}
+
+/// Settings linked to another place in the same project are changed there, and
+/// the link stays.
+#[test]
+fn project_settings_linked_inside_the_project_are_followed() {
+    for (opts, folder, name) in IN_PROJECT {
+        for whole_folder in [true, false] {
+            let d = sandbox("inside");
+            // Joined name by name: `mklink` reads a `/` in a path as an option.
+            let shared = d.join("proj").join("shared");
+            std::fs::create_dir_all(&shared).unwrap();
+            std::fs::write(shared.join(name), "{\"a\":1}").unwrap();
+            let link = if whole_folder {
+                link_dir(&shared, &d.join("proj").join(folder));
+                d.join("proj").join(folder)
+            } else {
+                std::fs::create_dir(d.join("proj").join(folder)).unwrap();
+                let link = d.join("proj").join(folder).join(name);
+                if !link_file(&shared.join(name), &link) {
+                    continue;
+                }
+                link
+            };
+            round_trip(&d, &[opts, &["--dir", "proj"]].concat(), &shared.join(name));
+            assert!(link.is_symlink(), "{opts:?}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// Your own settings can be kept anywhere, such as a dotfiles folder: they are
+/// changed there, and the link stays.
+#[test]
+fn your_own_linked_settings_are_followed_anywhere() {
+    for (agent, folder, name) in [
+        ("claude", ".claude", "settings.json"),
+        ("codex", ".codex", "hooks.json"),
+        ("gemini", ".gemini", "settings.json"),
+    ] {
+        for whole_folder in [true, false] {
+            let d = sandbox("own");
+            let (home, dotfiles) = (d.join("me"), d.join("dotfiles"));
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&dotfiles).unwrap();
+            std::fs::write(dotfiles.join(name), "{\"a\":1}").unwrap();
+            let link = if whole_folder {
+                link_dir(&dotfiles, &home.join(folder));
+                home.join(folder)
+            } else {
+                std::fs::create_dir(home.join(folder)).unwrap();
+                let link = home.join(folder).join(name);
+                if !link_file(&dotfiles.join(name), &link) {
+                    continue;
+                }
+                link
+            };
+            round_trip(&home, &[agent, "--user"], &dotfiles.join(name));
+            assert!(link.is_symlink(), "{agent}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// Install adds the guard to `file`, which holds `{"a":1}`, and uninstall takes
+/// it out again.
+fn round_trip(dir: &PathBuf, opts: &[&str], file: &Path) {
+    for (cmd, guarded) in [("install", true), ("uninstall", false)] {
+        let o = openpet(dir, &[&[cmd], opts].concat());
+        assert_eq!(o.status.code(), Some(0), "{cmd} {opts:?}: {}", text(&o).1);
+        let now = std::fs::read_to_string(file).unwrap();
+        assert_eq!(now.contains("guard"), guarded, "{cmd} {opts:?}: {now}");
+        assert!(now.contains("\"a\": 1"), "{cmd} {opts:?}: {now}");
+    }
 }
 
 /// `--home` picks where the old settings are copied to, as it does the rest.

@@ -6,9 +6,10 @@
 //! that isn't valid JSON is never overwritten. Before a file is changed, its old
 //! contents are copied to `~/.openpet/backups/`, outside the project (so git
 //! never sees it) and in the folder the policy keeps the agent out of. A
-//! settings file that is a link stays one, and a private one stays private.
+//! settings file that is a link stays one, and a private one stays private. A
+//! project's settings are only changed inside that project.
 
-use crate::{audit, paths};
+use crate::{audit, paths, realpath};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::Write;
@@ -230,6 +231,35 @@ pub struct Plan {
     pub notes: Vec<String>,
 }
 
+/// A project's settings may be a link, or sit in a folder that is one, as long as
+/// it leads to a file in the same project. Anywhere else, or nowhere, and openpet
+/// leaves it alone: that file isn't this project's to change. Your own settings
+/// (`--user`) may link wherever you like.
+fn stays_in_project(o: &Opts, path: &Path) -> Result<(), String> {
+    let linked = path.is_symlink() || path.parent().is_some_and(Path::is_symlink);
+    if o.scope == Scope::User || !linked {
+        return Ok(());
+    }
+    let project = realpath::resolve(".", &o.dir);
+    let real = path
+        .strip_prefix(&o.dir)
+        .ok()
+        .and_then(Path::to_str)
+        .and_then(|p| realpath::resolve(p, &o.dir));
+    match (project, real) {
+        (Some(project), Some(real)) if realpath::within(&real, &project) => Ok(()),
+        (Some(_), Some(real)) => Err(format!(
+            "{} is linked to {}, outside this project, so openpet left it alone. To change that file, run this in the project it belongs to, or edit it by hand. To give this project settings of its own, replace the link.",
+            path.display(),
+            real.display()
+        )),
+        _ => Err(format!(
+            "{} is a link that can't be followed, so openpet left it alone",
+            path.display()
+        )),
+    }
+}
+
 fn load(path: &Path) -> Result<(Option<String>, Map<String, Value>), String> {
     let raw = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -261,6 +291,7 @@ fn render(m: &Map<String, Value>) -> String {
 /// Work out the new file without writing it.
 pub fn plan_install(o: &Opts) -> Result<Plan, String> {
     let path = settings_path(o);
+    stays_in_project(o, &path)?;
     let (before, mut root) = load(&path)?;
     let mut notes = Vec::new();
     let replaced = strip_hooks(&mut root, false);
@@ -316,6 +347,7 @@ pub fn plan_install(o: &Opts) -> Result<Plan, String> {
 
 pub fn plan_uninstall(o: &Opts) -> Result<Plan, String> {
     let path = settings_path(o);
+    stays_in_project(o, &path)?;
     let (before, mut root) = load(&path)?;
     let mut notes = Vec::new();
     let n = strip_hooks(&mut root, true);
@@ -795,7 +827,7 @@ mod tests {
         assert_eq!(mode(&real), 0o600);
         // A link to nowhere is reported, not replaced.
         fs::remove_file(&real).unwrap();
-        let e = apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap_err();
+        let e = plan_install(&o).unwrap_err();
         assert!(e.contains("can't be followed"), "{e}");
         assert!(p.is_symlink());
         // A file others may read keeps that too.
