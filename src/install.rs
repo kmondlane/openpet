@@ -395,8 +395,11 @@ pub fn apply(p: &Plan) -> Result<bool, String> {
     let Some(after) = &p.after else {
         fs::remove_file(&file).map_err(|e| format!("can't remove {}: {e}", file.display()))?;
         // The agent's folder goes too if that leaves it empty; otherwise this
-        // fails and changes nothing.
-        let _ = fs::remove_dir(dir);
+        // fails and changes nothing. A linked folder is the user's own setup and
+        // stays: Windows would take the link away whatever the folder holds.
+        if !dir.is_symlink() {
+            let _ = fs::remove_dir(dir);
+        }
         return Ok(true);
     };
     fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
@@ -801,6 +804,38 @@ mod tests {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
         assert!(apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap());
         assert_eq!(mode(&p), 0o640);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Someone who links their whole `.claude` folder keeps the link, even when
+    /// uninstall takes the only settings file out of it.
+    #[test]
+    fn a_linked_folder_stays_linked() {
+        let d = tmpdir("linkdir");
+        let real = d.join("dotfiles");
+        let link = d.join(".claude");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("mine.txt"), "mine").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // A junction, because it needs no admin rights.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let o = opts(&d, Agent::Claude, Scope::Local);
+        assert!(apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap());
+        assert!(real.join("settings.local.json").exists());
+        assert!(apply(&in_dir(plan_uninstall(&o).unwrap(), &d)).unwrap());
+        assert!(!real.join("settings.local.json").exists());
+        assert!(link.is_symlink(), "the link stays");
+        assert_eq!(fs::read_to_string(link.join("mine.txt")).unwrap(), "mine");
         let _ = fs::remove_dir_all(&d);
     }
 
