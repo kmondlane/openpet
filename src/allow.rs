@@ -92,7 +92,8 @@ fn always_file(paths: &Paths) -> PathBuf {
 
 pub fn grant_once(paths: &Paths, a: &Asked, rule: &str, now: u128) -> Result<(), String> {
     let dir = once_dir(paths);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+    crate::paths::make_private_dir(&dir)
+        .map_err(|e| format!("can't make {}: {e}", dir.display()))?;
     let f = dir.join(key(a, rule));
     std::fs::write(&f, (now + ONCE_FOR_MS).to_string())
         .map_err(|e| format!("can't write {}: {e}", f.display()))
@@ -130,7 +131,7 @@ pub fn always(paths: &Paths) -> Vec<Always> {
 }
 
 fn save_always(paths: &Paths, list: &[Always]) -> Result<(), String> {
-    std::fs::create_dir_all(&paths.home)
+    crate::paths::make_private_dir(&paths.home)
         .map_err(|e| format!("can't make {}: {e}", paths.home.display()))?;
     let f = always_file(paths);
     let tmp = f.with_extension("tmp");

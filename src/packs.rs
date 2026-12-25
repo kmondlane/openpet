@@ -59,7 +59,7 @@ pub fn names() -> Vec<&'static str> {
 }
 
 fn save(paths: &Paths, list: &[String]) -> Result<(), String> {
-    std::fs::create_dir_all(&paths.home)
+    crate::paths::make_private_dir(&paths.home)
         .map_err(|e| format!("can't make {}: {e}", paths.home.display()))?;
     let mut body =
         String::from("# Rule packs openpet adds to the policy. Change with `openpet packs`.\n");

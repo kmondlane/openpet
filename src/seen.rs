@@ -62,7 +62,7 @@ pub fn record(p: &Paths, session: &str, now: u128) {
     let Ok(json) = serde_json::to_string(&s) else {
         return;
     };
-    let _ = std::fs::create_dir_all(&p.home);
+    let _ = crate::paths::make_private_dir(&p.home);
     let tmp = p.home.join(format!("seen.json.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, p.seen()).is_err() {
         let _ = std::fs::remove_file(&tmp);

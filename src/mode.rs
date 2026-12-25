@@ -41,7 +41,7 @@ pub fn run(paths: &Paths, rest: &[String]) -> i32 {
             0
         }
         Some("watch-only" | "watch") => {
-            let done = std::fs::create_dir_all(&paths.home)
+            let done = crate::paths::make_private_dir(&paths.home)
                 .and_then(|_| std::fs::write(paths.mode(), "watch-only\n"));
             match done {
                 Ok(()) => {

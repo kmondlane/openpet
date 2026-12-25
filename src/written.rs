@@ -82,7 +82,7 @@ pub fn record(p: &Paths, session: &str, scripts: &[PathBuf], now: u128) {
     let Ok(json) = serde_json::to_string(&w) else {
         return;
     };
-    let _ = std::fs::create_dir_all(&p.home);
+    let _ = crate::paths::make_private_dir(&p.home);
     let tmp = p
         .home
         .join(format!("written.json.{}.tmp", std::process::id()));

@@ -5,11 +5,13 @@
 //! that isn't openpet's, and every other setting are left as they were. A file
 //! that isn't valid JSON is never overwritten. Before a file is changed, its old
 //! contents are copied to `~/.openpet/backups/`, outside the project (so git
-//! never sees it) and in the folder the policy keeps the agent out of.
+//! never sees it) and in the folder the policy keeps the agent out of. A
+//! settings file that is a link stays one, and a private one stays private.
 
-use crate::paths;
+use crate::{audit, paths};
 use serde_json::{Map, Value, json};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +23,8 @@ pub enum Agent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// `.claude/settings.local.json` in a project: you only, ignored by git.
+    /// `.claude/settings.local.json` in a project: you only. Claude Code tells
+    /// git to ignore this file only when it makes the file itself.
     Local,
     /// `.claude/settings.json` (or `.codex/hooks.json`) in a project: shared
     /// with everyone who clones it.
@@ -166,39 +169,44 @@ pub fn wanted(agent: Agent, exe: &str, home: Option<&Path>) -> Value {
     }
 }
 
-/// Take every openpet hook out of `hooks.<event>`, dropping groups and events
-/// left empty. Returns how many hook entries were removed.
+/// Take every openpet hook out of `hooks.<event>`, dropping the groups and
+/// events that this leaves empty. Lists that were empty before are the user's
+/// and stay. Returns how many hook entries were removed.
 fn strip_hooks(root: &mut Map<String, Value>, tidy: bool) -> usize {
     let mut removed = 0;
+    let mut emptied = Vec::new();
     let Some(Value::Object(hooks)) = root.get_mut("hooks") else {
         return 0;
     };
-    for (_event, groups) in hooks.iter_mut() {
+    for (event, groups) in hooks.iter_mut() {
         let Value::Array(groups) = groups else {
             continue;
         };
-        for g in groups.iter_mut() {
-            if let Some(Value::Array(items)) = g.get_mut("hooks") {
-                let before = items.len();
-                items.retain(|h| {
-                    !h.get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_openpet_command)
-                });
-                removed += before - items.len();
-            }
-        }
-        groups.retain(|g| match g.get("hooks") {
-            Some(Value::Array(items)) => !items.is_empty(),
-            _ => true,
+        let had = groups.len();
+        groups.retain_mut(|g| {
+            let Some(Value::Array(items)) = g.get_mut("hooks") else {
+                return true;
+            };
+            let before = items.len();
+            items.retain(|h| {
+                !h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_openpet_command)
+            });
+            removed += before - items.len();
+            !items.is_empty() || items.len() == before
         });
+        if groups.is_empty() && had > 0 {
+            emptied.push(event.clone());
+        }
     }
     // On install the emptied lists are refilled in place, which keeps the
     // file's key order and makes a second install a no-op.
     if tidy {
-        hooks.retain(|_, groups| !matches!(groups, Value::Array(a) if a.is_empty()));
-        if hooks.is_empty() {
-            root.remove("hooks");
+        hooks.retain(|event, _| !emptied.contains(event));
+        if hooks.is_empty() && removed > 0 {
+            // `remove` would move the last setting into the gap.
+            root.shift_remove("hooks");
         }
     }
     removed
@@ -217,6 +225,7 @@ pub struct Plan {
     /// Where the old file is copied before it is replaced.
     pub backup: PathBuf,
     pub before: Option<String>,
+    /// None takes the file away, if there is one.
     pub after: Option<String>,
     pub notes: Vec<String>,
 }
@@ -297,7 +306,7 @@ pub fn plan_install(o: &Opts) -> Result<Plan, String> {
     }
     let after = render(&root);
     Ok(Plan {
-        backup: backup_path(&path),
+        backup: backup_path(&o.home, &path),
         path,
         before,
         after: Some(after),
@@ -310,18 +319,29 @@ pub fn plan_uninstall(o: &Opts) -> Result<Plan, String> {
     let (before, mut root) = load(&path)?;
     let mut notes = Vec::new();
     let n = strip_hooks(&mut root, true);
-    notes.push(format!("removed {n} openpet hook(s)"));
-    if statusline_cmd(&root).is_some_and(|c| is_openpet_command(&c)) {
-        root.remove("statusLine");
+    if n > 0 {
+        notes.push(format!("removed {n} openpet hook(s)"));
+    }
+    let pet = statusline_cmd(&root).is_some_and(|c| is_openpet_command(&c));
+    if pet {
+        root.shift_remove("statusLine");
         notes.push("removed openpet's status line".into());
     }
-    let after = if before.is_none() && root.is_empty() {
+    let after = if n == 0 && !pet {
+        notes.push(
+            "nothing of openpet's in this file. `openpet doctor` lists the settings files that run it."
+                .into(),
+        );
+        before.clone()
+    } else if root.is_empty() && !path.is_symlink() {
+        // Only openpet was in it, so don't leave an empty file behind.
+        notes.push("nothing else is in the file, so the file goes too".into());
         None
     } else {
         Some(render(&root))
     };
     Ok(Plan {
-        backup: backup_path(&path),
+        backup: backup_path(&o.home, &path),
         path,
         before,
         after,
@@ -329,36 +349,79 @@ pub fn plan_uninstall(o: &Opts) -> Result<Plan, String> {
     })
 }
 
-/// Write the plan: a backup of the old file first, then the new file via a
+/// The file to write: a link (say, into a dotfiles folder) is followed, so it
+/// stays a link and the file it leads to gets the change.
+fn real_file(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    fs::canonicalize(path).map_err(|e| {
+        format!(
+            "{} is a link that can't be followed ({e}), so openpet left it alone",
+            path.display()
+        )
+    })
+}
+
+/// Write a file that only you can read. The settings it is made from may be
+/// private, so the text never sits in a readable file, even for a moment.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let _ = fs::remove_file(path);
+    let mut o = fs::OpenOptions::new();
+    let mut f = audit::private(o.write(true).create_new(true)).open(path)?;
+    f.write_all(text.as_bytes())
+}
+
+/// Carry out the plan: a backup of the old file first, then the new file via a
 /// temporary file and a rename, so a crash never leaves half a settings file.
 pub fn apply(p: &Plan) -> Result<bool, String> {
-    let Some(after) = &p.after else {
-        return Ok(false);
-    };
-    if p.before.as_deref() == Some(after.as_str()) {
+    if p.before == p.after {
         return Ok(false);
     }
-    let dir = p.path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let file = real_file(&p.path)?;
+    let dir = file.parent().unwrap_or(Path::new("."));
     if let Some(before) = &p.before {
         let bak = &p.backup;
         if let Some(d) = bak.parent() {
-            fs::create_dir_all(d).map_err(|e| format!("can't create {}: {e}", d.display()))?;
+            paths::make_private_dir(d).map_err(|e| format!("can't create {}: {e}", d.display()))?;
         }
-        fs::write(bak, before).map_err(|e| format!("can't write {}: {e}", bak.display()))?;
+        write_private(bak, before).map_err(|e| format!("can't write {}: {e}", bak.display()))?;
     }
-    let tmp = p.path.with_extension("json.openpet-tmp");
-    fs::write(&tmp, after).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &p.path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("can't replace {}: {e}", p.path.display())
-    })?;
+    let Some(after) = &p.after else {
+        fs::remove_file(&file).map_err(|e| format!("can't remove {}: {e}", file.display()))?;
+        // The agent's folder goes too if that leaves it empty; otherwise this
+        // fails and changes nothing.
+        let _ = fs::remove_dir(dir);
+        return Ok(true);
+    };
+    fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let tmp = file.with_extension("json.openpet-tmp");
+    let written = match fs::metadata(&file) {
+        Ok(old) => write_private(&tmp, after).and_then(|()| keep_permissions(&tmp, &old)),
+        Err(_) => fs::write(&tmp, after),
+    };
+    written
+        .and_then(|()| fs::rename(&tmp, &file))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("can't replace {}: {e}", file.display())
+        })?;
     Ok(true)
+}
+
+/// Give the new file the old one's permissions, so a private file stays private
+/// and a shared one stays shared.
+fn keep_permissions(new: &Path, old: &fs::Metadata) -> std::io::Result<()> {
+    #[cfg(unix)]
+    fs::set_permissions(new, old.permissions())?;
+    #[cfg(not(unix))]
+    let _ = (new, old);
+    Ok(())
 }
 
 /// `~/.openpet/backups/<time>-<path with separators as _>`, e.g.
 /// `20261214T221500-C_Users_kris_proj_.claude_settings.local.json`.
-pub fn backup_path(path: &Path) -> PathBuf {
+pub fn backup_path(home: &Path, path: &Path) -> PathBuf {
     let flat: String = path
         .display()
         .to_string()
@@ -369,9 +432,7 @@ pub fn backup_path(path: &Path) -> PathBuf {
         .trim_start_matches('_')
         .to_string();
     let ts = crate::util::now_unix_ms();
-    paths::openpet_home()
-        .join("backups")
-        .join(format!("{ts}-{flat}"))
+    home.join("backups").join(format!("{ts}-{flat}"))
 }
 
 /// `openpet install` / `openpet uninstall`. Returns the exit code.
@@ -411,12 +472,22 @@ pub fn run(cmd: &str, rest: &[String], exe: String, home: PathBuf) -> i32 {
                     eprintln!("openpet: {n}");
                 }
             }
-            let what = if changed {
+            let what = if changed && plan.after.is_none() {
+                "removed"
+            } else if changed {
                 "updated"
+            } else if plan.before.is_none() && plan.after.is_none() {
+                "not there"
             } else {
                 "already up to date"
             };
             println!("{}: {what}", plan.path.display());
+            if changed
+                && plan.path.is_symlink()
+                && let Ok(real) = fs::canonicalize(&plan.path)
+            {
+                println!("it's a link, so the change is in {}", real.display());
+            }
             if changed && plan.before.is_some() {
                 println!("old copy: {}", plan.backup.display());
             }
@@ -480,10 +551,12 @@ mod tests {
 
     #[test]
     fn backups_live_under_openpet_home() {
-        let b = backup_path(Path::new(
-            "C:\\Users\\k\\proj\\.claude\\settings.local.json",
-        ));
-        assert!(b.starts_with(paths::openpet_home().join("backups")));
+        let home = Path::new("pet home");
+        let b = backup_path(
+            home,
+            Path::new("C:\\Users\\k\\proj\\.claude\\settings.local.json"),
+        );
+        assert!(b.starts_with(home.join("backups")));
         let name = b.file_name().unwrap().to_string_lossy().to_string();
         assert!(
             name.ends_with("-C_Users_k_proj_.claude_settings.local.json"),
@@ -618,6 +691,93 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// Install then uninstall gives back the same settings, in the same order,
+    /// with the lists that were already empty.
+    #[test]
+    fn uninstall_gives_back_the_same_settings() {
+        let d = tmpdir("same");
+        let p = d.join(".claude/settings.local.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mine: Value = serde_json::from_str(
+            r#"{"hooks":{"Stop":[],"PreToolUse":[{"matcher":"X","hooks":[]}]},"a":1,"b":2,"c":3}"#,
+        )
+        .unwrap();
+        let before = render(mine.as_object().unwrap());
+        fs::write(&p, &before).unwrap();
+        let o = opts(&d, Agent::Claude, Scope::Local);
+        assert!(apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap());
+        assert!(apply(&in_dir(plan_uninstall(&o).unwrap(), &d)).unwrap());
+        assert_eq!(fs::read_to_string(&p).unwrap(), before);
+        // With openpet's status line in the middle, the rest keeps its order.
+        fs::write(
+            &p,
+            r#"{"statusLine":{"type":"command","command":"openpet statusline"},"a":1,"b":2,"c":3}"#,
+        )
+        .unwrap();
+        assert!(apply(&in_dir(plan_uninstall(&o).unwrap(), &d)).unwrap());
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn uninstall_leaves_a_file_without_openpet_alone() {
+        let d = tmpdir("none");
+        let p = d.join(".claude/settings.local.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let o = opts(&d, Agent::Claude, Scope::Local);
+        for mine in ["{\"a\":1,\"hooks\":{\"Stop\":[]}}", "{}", ""] {
+            fs::write(&p, mine).unwrap();
+            let plan = plan_uninstall(&o).unwrap();
+            assert!(plan.notes[0].contains("openpet doctor"), "{:?}", plan.notes);
+            assert!(!apply(&in_dir(plan, &d)).unwrap());
+            assert_eq!(fs::read_to_string(&p).unwrap(), mine);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Someone who keeps their settings in a dotfiles folder, readable by them
+    /// alone, still has that after an install and an uninstall.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_private_file_stays_linked_and_private() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tmpdir("link");
+        let p = d.join(".claude/settings.local.json");
+        let real = d.join("dotfiles.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&real, "{}").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&real, &p).unwrap();
+        let mode = |f: &Path| fs::metadata(f).unwrap().permissions().mode() & 0o777;
+        let o = opts(&d, Agent::Claude, Scope::Local);
+        let plan = in_dir(plan_install(&o).unwrap(), &d);
+        assert!(apply(&plan).unwrap());
+        assert!(p.is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains("guard"));
+        assert_eq!(mode(&real), 0o600);
+        assert_eq!(mode(&plan.backup), 0o600, "backup");
+        assert_eq!(mode(plan.backup.parent().unwrap()), 0o700, "backups");
+        assert!(apply(&in_dir(plan_uninstall(&o).unwrap(), &d)).unwrap());
+        assert!(p.is_symlink());
+        assert_eq!(read(&real), json!({}));
+        assert_eq!(mode(&real), 0o600);
+        // A link to nowhere is reported, not replaced.
+        fs::remove_file(&real).unwrap();
+        let e = apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap_err();
+        assert!(e.contains("can't be followed"), "{e}");
+        assert!(p.is_symlink());
+        // A file others may read keeps that too.
+        fs::remove_file(&p).unwrap();
+        fs::write(&p, r#"{"a":1}"#).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(apply(&in_dir(plan_install(&o).unwrap(), &d)).unwrap());
+        assert_eq!(mode(&p), 0o640);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn codex_project_hooks() {
         let d = tmpdir("codex");
@@ -627,7 +787,7 @@ mod tests {
         assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], ".*");
         assert!(v.get("statusLine").is_none());
         apply(&in_dir(plan_uninstall(&o).unwrap(), &d)).unwrap();
-        assert_eq!(read(&d.join(".codex/hooks.json")), json!({}));
+        assert!(!d.join(".codex").exists(), "nothing of openpet's stays");
         let _ = fs::remove_dir_all(&d);
     }
 
