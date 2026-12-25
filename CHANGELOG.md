@@ -44,10 +44,14 @@ the new allow rules.
   it for a place on the drive, so an agent working in the top folder of a drive
   (`C:\`) could read it without asking. Git Bash reads it from its own folders.
   Git Bash's `/c/code` still counts as `C:\code`, and in PowerShell it now asks.
+- On Windows, a shell path with `..` after a folder name, such as
+  `link/../notes.txt`, or in front when the agent's own folder is a link. Git
+  Bash's programs and the others can disagree about where those lead.
 - A line that takes too long to look into: more than about 4,000 words that may
   name files, or 3 seconds.
 - `git` in a folder that only looks like the inside of a repository, or whose
-  `.git` file points at one: git runs programs that its config names.
+  `.git` points at settings kept elsewhere: git runs programs that its config
+  names.
 - `rg` in a hidden folder named on the line, such as `rg key .aws`: it reads
   hidden files there. Also `rg` where an ignore file has a line such as `!.env`.
 - PowerShell paths on another drive, such as `cat env:TOKEN`, on every system, and

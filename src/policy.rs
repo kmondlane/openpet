@@ -17,7 +17,7 @@ use crate::shellwords::{cmdlet_words, words};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_POLICY: &str = include_str!("../policy.default.toml");
@@ -358,13 +358,16 @@ impl Scope {
     }
 
     /// How many folder names are above a place's part of the workspace. Those
-    /// are the person's own choice, except that a hidden folder stays one.
+    /// are the person's own choice, except that a hidden folder stays one, and
+    /// so does everything below a folder such as `.aws`.
     fn above_root(&self, p: &Path) -> usize {
         self.root_of(p).map_or(0, |r| {
             let hidden = r
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with('.'));
-            r.components().count() - usize::from(hidden)
+            r.components()
+                .position(|c| files::is_private(&c.as_os_str().to_string_lossy()))
+                .unwrap_or(r.components().count() - usize::from(hidden))
         })
     }
 
@@ -397,7 +400,7 @@ impl Scope {
         let from = match &c.workdir {
             None => cwd.clone(),
             Some(w) => resolve(w, cwd)
-                .filter(|_| self.inside(w, cwd))
+                .filter(|_| self.inside(w, cwd) && is_spelled_out(w, cwd))
                 .ok_or("runs in a folder outside the workspace")?,
         };
         let look = Look {
@@ -561,6 +564,23 @@ impl Scope {
         self.inside(to, from).then(|| resolve(to, from))?
     }
 
+    /// Whether every way of reading the `..` in a path leads to one place. On
+    /// Windows, Git Bash's own programs follow a link before the `..` after it
+    /// and go from `/c` up to `/`, and the others do neither.
+    fn climbs_plainly(&self, a: &str, from: &Path) -> bool {
+        if !cfg!(windows) {
+            return true;
+        }
+        let mut parts = a.split(['/', '\\']).filter(|p| *p != ".").peekable();
+        let mut up = 0;
+        while parts.next_if(|p| *p == "..").is_some() {
+            up += 1;
+        }
+        let names = |c: &Component| matches!(c, Component::Normal(_));
+        !parts.any(|p| p == "..")
+            && (up == 0 || self.cwd_is_real && up <= from.components().filter(names).count())
+    }
+
     /// Whether one entry of an allow rule covers one command run in `from`.
     /// `Ok(false)` when the entry is for another command.
     fn covers_one(
@@ -626,7 +646,8 @@ impl Scope {
         }
         let place = |a: &str| {
             let a = slashes(a, shell);
-            resolve(&a, &from).filter(|_| same_place_for(&a, shell))
+            resolve(&a, &from)
+                .filter(|_| same_place_for(&a, shell) && self.climbs_plainly(&a, &from))
         };
         // Protected by name, also when the name came from a wildcard, a loop
         // or a variable, where the deny rules may not see it.
@@ -1104,12 +1125,15 @@ fn repository_of(dir: &Path) -> Repository {
         if let Ok(meta) = dot_git.symlink_metadata() {
             // What git itself looks for. It passes over any other `.git`
             // folder and looks further, so do that too.
-            let real = std::fs::read_to_string(dot_git.join("HEAD"))
-                .is_ok_and(|h| names_a_commit(&h))
-                && dot_git.join("objects").is_dir()
-                && dot_git.join("refs").is_dir();
-            if meta.is_dir() && real {
+            let head = std::fs::read_to_string(dot_git.join("HEAD"));
+            let whole = dot_git.join("objects").is_dir() && dot_git.join("refs").is_dir();
+            // With this file the settings and the rest are kept elsewhere.
+            let elsewhere = there(dot_git.join("commondir"));
+            if meta.is_dir() && whole && !elsewhere && head.is_ok_and(|h| names_a_commit(&h)) {
                 return Repository::In(dir.to_path_buf());
+            }
+            if meta.is_dir() && (whole || elsewhere) && there(dot_git.join("HEAD")) {
+                return Repository::Odd;
             }
             if !meta.is_dir() {
                 // Worktrees and submodules: `gitdir: …/.git/worktrees/name`.
@@ -3966,11 +3990,30 @@ mod tests {
         );
     }
 
+    /// git also takes a `.git` that keeps its settings in another folder, or
+    /// spells its HEAD in another way.
+    #[test]
+    fn a_git_folder_with_settings_elsewhere_asks() {
+        for (name, file, text) in [
+            ("common", ".git/commondir", "../evil"),
+            ("spaces", ".git/HEAD", "ref:   refs/heads/main"),
+        ] {
+            let ws = Ws::new(name, &["a.md", "evil/config"]).repo();
+            ws.all("", Decision::Allow, &["git diff", "git status"]);
+            ws.write(file, text);
+            ws.all("", Decision::Ask, &["git diff", "git status"]);
+        }
+    }
+
     /// A hidden folder stays one when the agent works in it.
     #[test]
     fn working_in_a_hidden_folder_does_not_open_it() {
         let ws = Ws::new("within", &[".aws/credentials", ".aws/config", "a.md"]).repo();
         let lone = Ws::new("lone", &[".aws/credentials", ".aws/config"]);
+        let deep = Ws::new("deep", &[".aws/sso/cache/t.json", ".tool/work/a.md"]);
+        ws.all("", Decision::Allow, &["cat a.md"]);
+        deep.all(".aws/sso", Decision::Ask, &["grep -r t .", "rg t"]);
+        deep.all(".tool/work", Decision::Allow, &["grep -r t .", "cat a.md"]);
         for ws in [&ws, &lone] {
             ws.all(
                 ".aws",
@@ -4018,11 +4061,49 @@ mod tests {
         }
     }
 
+    /// `..` after a link leads to two places, and so does going up past the
+    /// drive's top folder. `..` in front of the names only leads to one.
+    #[cfg(windows)]
+    #[test]
+    fn dots_after_a_link_ask_on_windows() {
+        let ws = Ws::new("dots", &["ws/sub/a.md", "ws/top.md", "out/x", "top.md"]);
+        let ws = Ws(ws.0.join("ws")).repo();
+        link_dir(&ws.0.parent().unwrap().join("out"), &ws.0.join("lnk"));
+        link_dir(&ws.0.join("sub"), &ws.0.parent().unwrap().join("j"));
+        for tool in ["Bash", "PowerShell"] {
+            let v = |at: &str, c: &str| ws.from(at, tool, json!({"command": c}));
+            for c in [
+                "cat lnk/../top.md",
+                "head -5 sub/../lnk/../top.md",
+                "grep k lnk/../top.md",
+                "cat ./lnk/./../top.md",
+            ] {
+                assert_eq!(v("", c), Decision::Ask, "{tool}: {c}");
+            }
+            for c in ["cat ../top.md", "cat ./../top.md", "rg k ../sub"] {
+                assert_eq!(v("sub", c), Decision::Allow, "{tool}: {c}");
+                assert_eq!(v("../j", c), Decision::Ask, "{tool} from a link: {c}");
+            }
+            for (cwd, c) in [
+                (r"C:\dev", "cat /c/../dev/clipboard"),
+                (r"C:\dev", "cat ../../dev/clipboard"),
+                (r"C:\dev", "cat C:/../dev/clipboard"),
+            ] {
+                let v = ruling(tool, json!({"command": c}), cwd, r"C:\h\.openpet").0;
+                assert_eq!(v, Decision::Ask, "{tool}: {c}");
+            }
+        }
+        let _ = fs::remove_dir_all(ws.0.parent().unwrap());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_reached_through_a_link_has_no_certain_parent() {
         let ws = Ws::new("lnk", &["sub/deep/x", "README.md", "sub/README.md"]).repo();
         std::os::unix::fs::symlink(ws.0.join("sub/deep"), ws.0.join("lnk")).unwrap();
+        // The same when a tool names the folder for one call.
+        let input = json!({"command": "cd .. && cat README.md", "workdir": "lnk"});
+        assert_eq!(ws.from("", "exec_command", input), Decision::Ask);
         ws.all(
             "lnk",
             Decision::Ask,

@@ -130,6 +130,11 @@ const PRIVATE: [&str; 8] = [
     ".aws", ".ssh", ".gnupg", ".kube", ".docker", ".config", ".azure", ".openpet",
 ];
 
+/// Whether a folder has such a name. Case doesn't count on Windows and macOS.
+pub fn is_private(name: &str) -> bool {
+    PRIVATE.contains(&name.to_lowercase().as_str())
+}
+
 /// What a search leaves out: `--exclude-dir=…`.
 pub type Skipped = Vec<String>;
 
@@ -199,8 +204,7 @@ fn look_through(
                 if name == ".git" || skip.contains(&name) {
                     continue;
                 }
-                // Case doesn't count on Windows and macOS.
-                if PRIVATE.contains(&name.to_lowercase().as_str()) {
+                if is_private(&name) {
                     return false;
                 }
                 left.push((e.path(), path));
