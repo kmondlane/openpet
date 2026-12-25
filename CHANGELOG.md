@@ -21,7 +21,6 @@ the new allow rules.
   `--version` of common tools.
 - `git add` with files named one by one, and `mkdir`, inside the workspace.
 - The agent's own to-do list, its background commands and its questions to you.
-
 - Bash lines that set variables to plain text, loop over known words with `for`,
   use `*` and `?`, escape characters or hold comments. openpet writes out what
   bash would run and checks every command of it. `$(…)`, `while`, `if` and other
@@ -41,6 +40,12 @@ the new allow rules.
 - In PowerShell, a program given a word with a `"` inside, or one with a space
   that ends in `\`. Windows PowerShell passes it on as several words, so
   `cargo test 'x" --config "evil'` could add an option.
+- On Windows, a shell path such as `/tmp/x` or `/proc/self/environ`. openpet took
+  it for a place on the drive, so an agent working in the top folder of a drive
+  (`C:\`) could read it without asking. Git Bash reads it from its own folders.
+  Git Bash's `/c/code` still counts as `C:\code`, and in PowerShell it now asks.
+- A line that takes too long to look into: more than about 4,000 words that may
+  name files, or 3 seconds.
 - `git` in a folder that only looks like the inside of a repository, or whose
   `.git` file points at one: git runs programs that its config names.
 - `rg` in a hidden folder named on the line, such as `rg key .aws`: it reads

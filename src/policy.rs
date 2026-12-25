@@ -18,6 +18,7 @@ use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_POLICY: &str = include_str!("../policy.default.toml");
 
@@ -402,6 +403,7 @@ impl Scope {
         let look = Look {
             denied,
             left: Cell::new(files::MAX_LOOKED_AT),
+            since: Instant::now(),
         };
         let (commands, places) = if c.shell == Shell::Bash {
             self.bash_commands(line, &from, &look)?
@@ -596,9 +598,13 @@ impl Scope {
             return Err("in a folder that isn't an ordinary repository".into());
         }
         // Finding out where a word leads takes the system a while.
-        for _ in 0..rest.len() * files::PER_WORD {
-            files::spend(&look.left).ok_or("too much to look at")?;
-        }
+        let spend = |words: usize| {
+            (0..words * files::PER_WORD)
+                .try_for_each(|_| files::spend(&look.left))
+                .filter(|_| look.has_time())
+                .ok_or("too much to look at")
+        };
+        spend(rest.len())?;
         // Wildcards become the files they stand for, as bash does it. One in
         // an option (`--include=*.ts`) only matches a file of that name.
         // The files come in an order that depends on the system, so none may be
@@ -614,9 +620,7 @@ impl Scope {
                 if found.iter().any(|f| f.starts_with('-')) {
                     return Err("a wildcard that takes in an option".into());
                 }
-                for _ in 0..found.len() * files::PER_WORD {
-                    files::spend(&look.left).ok_or("too much to look at")?;
-                }
+                spend(found.len())?;
                 filled.extend(found.into_iter().map(|f| (f, true)));
             }
         }
@@ -647,7 +651,7 @@ impl Scope {
                 }
                 _ => a,
             };
-            let known = literal(a, shell) && place(a).is_some();
+            let known = literal(a, shell) && look.has_time() && place(a).is_some();
             known && self.inside(&slashes(a, shell), &from) && !shown(a)
         };
         let named_file = |a: &str| {
@@ -817,6 +821,14 @@ struct Look<'a> {
     denied: Denied<'a>,
     /// How many more files may be looked at for this line.
     left: Cell<usize>,
+    since: Instant,
+}
+
+impl Look<'_> {
+    /// Agents wait 10 seconds for the guard, and a disk can be slow.
+    fn has_time(&self) -> bool {
+        self.since.elapsed() < Duration::from_secs(3)
+    }
 }
 
 const WILD: &str = "** or a wildcard for very many files";
