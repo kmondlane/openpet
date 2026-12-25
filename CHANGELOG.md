@@ -2,7 +2,7 @@
 
 ## 0.4.1
 
-Fixes to installing and removing openpet (#45). The policy and the hooks are the
+Fixes to installing and removing openpet (#45, #46). The policy and the hooks are the
 same as in 0.4.0, so if the new binary replaces the old one in the same place,
 there's nothing to reinstall.
 
@@ -10,8 +10,8 @@ there's nothing to reinstall.
   because the demo is a crate too; without `openpet` at the end, cargo stopped
   with "multiple packages with binaries found".
 - `openpet uninstall` removes a settings file that held only openpet's entries,
-  and the folder if that leaves it empty, instead of leaving `{}` behind. The old
-  file is still copied to `~/.openpet/backups/`.
+  and the folder if that leaves it empty, instead of leaving `{}` behind. A folder
+  that is a link stays. The old file is still copied to `~/.openpet/backups/`.
 - `openpet uninstall` leaves a file with nothing of openpet's in it exactly as it
   is, and points to `openpet doctor`. Before, it re-indented the file. Your own
   empty hook lists and the order of your settings are kept.
