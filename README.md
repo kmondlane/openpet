@@ -231,7 +231,7 @@ Cursor and GitHub Copilot CLI aren't supported yet (issue #19).
 | `openpet install [claude\|codex\|gemini] [--local\|--project\|--user] [--dir DIR] [--dry-run] [--replace-statusline]` | Add openpet's hooks and status line to the agent's settings file, keeping everything else |
 | `openpet uninstall [same options]` | Take openpet's hooks and status line back out |
 | `openpet doctor [--dir DIR]` | Check the install: policy, log, pet, and which settings files run openpet. Flags a hook that points at an openpet that's no longer there. Reads only |
-| `openpet scan [DIR]` | Before you start an agent in a cloned repo: lists the hooks, status line, helpers, MCP servers and skills it would load, and instructions hidden for the agent (HTML comments, invisible characters). Exit 1 if anything would run around the guard or is hidden. Reads only |
+| `openpet scan [DIR]` | Before you start an agent in a cloned repo: lists the hooks, status line, helpers, MCP servers and skills it would load, and instructions hidden for the agent (HTML comments, invisible characters). Each skill comes with the source the repo gives for it in `skills-lock.json`, or "Source unknown". That's the repo's word, which scan doesn't check. Exit 1 if anything would run around the guard or is hidden. Reads only |
 | `openpet hooks [claude\|codex\|gemini]` | Print the hook settings as plain JSON (where they go is printed on stderr) |
 | `openpet policy` | Print the built-in policy |
 | `openpet explain [--tool T] [--json] "COMMAND"` | Which rules match a call, which one wins and why |

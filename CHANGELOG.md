@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `openpet scan` shows where each skill comes from, if the repo's
+  `skills-lock.json` names a source, and "Source unknown" if not. It says that
+  this is the repo's own claim and doesn't check it. Still offline, and the exit
+  code is the same as before.
+
 ## 0.4.2
 
 One change to how linked settings are handled (#47). The policy and the hooks are

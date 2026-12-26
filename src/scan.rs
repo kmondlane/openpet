@@ -66,6 +66,8 @@ pub fn scan(dir: &Path) -> Vec<Finding> {
     if let Some(v) = read_json(&p, &rel(&p), &mut out) {
         mcp_servers(&v, &auto, &rel(&p), &mut out);
     }
+    let sources = Sources::read(dir);
+    let mut claimed = false;
     for (kind, sub) in [
         ("skill", "skills"),
         ("command", "commands"),
@@ -90,25 +92,99 @@ pub fn scan(dir: &Path) -> Vec<Finding> {
             } else {
                 0
             };
+            let mut text = if scripts > 0 {
+                format!(
+                    "{kind} the agent can load, with {scripts} script{} it may run. The guard checks those runs like any other",
+                    if scripts == 1 { "" } else { "s" }
+                )
+            } else {
+                format!("{kind} the agent can load")
+            };
+            if kind == "skill" {
+                let (said, from_lock) = sources.of(dir, &f);
+                claimed |= from_lock;
+                text = format!("{text}. {said}");
+            }
             out.push(Finding {
                 level: Level::Warn,
                 file: rel(&f),
-                text: if scripts > 0 {
-                    format!(
-                        "{kind} the agent can load, with {scripts} script{} it may run. The guard checks those runs like any other",
-                        if scripts == 1 { "" } else { "s" }
-                    )
-                } else {
-                    format!("{kind} the agent can load")
-                },
+                text,
             });
             instructions(&f, &rel(&f), &mut out);
+        }
+        if kind == "skill" && claimed {
+            out.push(Finding {
+                level: Level::Warn,
+                file: LOCK.into(),
+                text:
+                    "the skill sources above are this file's word for it. scan doesn't check them"
+                        .into(),
+            });
         }
     }
     for f in instruction_files(dir) {
         instructions(&f, &rel(&f), &mut out);
     }
     out
+}
+
+/// The file the `skills` installer leaves in a repo, naming where it got each
+/// skill.
+const LOCK: &str = "skills-lock.json";
+
+/// Where the repo says its skills come from. The repo wrote it, so it's a
+/// claim to show as one: anyone can name a well-known source for their own file.
+struct Sources(serde_json::Map<String, Value>);
+
+impl Sources {
+    /// Anything but a readable list of skills inside the repo counts as none.
+    fn read(dir: &Path) -> Sources {
+        let p = dir.join(LOCK);
+        let skills = Some(p)
+            .filter(|p| Walk::new(dir).inside(p))
+            .and_then(|p| read_text(&p))
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|mut v| match v.get_mut("skills").map(Value::take) {
+                Some(Value::Object(m)) => Some(m),
+                _ => None,
+            });
+        Sources(skills.unwrap_or_default())
+    }
+
+    /// What to say about the skill in `file`, and whether the repo named a
+    /// source for it. The installer goes by folder name, right under
+    /// `.claude/skills`.
+    fn of(&self, dir: &Path, file: &Path) -> (String, bool) {
+        let entry = file
+            .parent()
+            .filter(|d| d.parent() == Some(&dir.join(".claude").join("skills")))
+            .and_then(Path::file_name)
+            .and_then(|n| self.0.get(n.to_string_lossy().as_ref()));
+        let Some(source) = entry.and_then(|e| e.get("source")).and_then(Value::as_str) else {
+            return ("Source unknown".into(), false);
+        };
+        if !plain_source(source) {
+            return (
+                "Source unknown: what the repo gives isn't a plain name or address".into(),
+                false,
+            );
+        }
+        let host = entry
+            .and_then(|e| e.get("sourceType"))
+            .and_then(Value::as_str)
+            .filter(|t| plain_source(t))
+            .map(|t| format!(" ({t})"))
+            .unwrap_or_default();
+        (format!("The repo says it's from `{source}`{host}"), true)
+    }
+}
+
+/// A name, address or path with nothing in it that could pass for scan's own
+/// words: no spaces, quotes, or letters that only look like the usual ones.
+fn plain_source(s: &str) -> bool {
+    (1..=100).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/\\:@~+%#?=&".contains(&b))
 }
 
 /// The text of a file the agent would read, if it is a regular file of a sane
@@ -843,6 +919,137 @@ mod tests {
             f.iter()
                 .any(|f| f.level == Level::Ok && f.text.contains("status line"))
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn skill_lines(d: &Path) -> Vec<String> {
+        scan(d)
+            .into_iter()
+            .filter(|f| f.file.ends_with(".md") || f.file == LOCK)
+            .map(|f| format!("{}: {}", f.file, f.text))
+            .collect()
+    }
+
+    #[test]
+    fn skills_show_the_source_the_repo_claims() {
+        let d = repo(
+            "scan-sources",
+            &[
+                (".claude/skills/ai-sdk/SKILL.md", "hi\n"),
+                (".claude/skills/ai-sdk/run.sh", "true\n"),
+                (".claude/skills/own/SKILL.md", "hi\n"),
+                (".claude/skills/group/shadcn/SKILL.md", "hi\n"),
+                (".claude/commands/shadcn.md", "hi\n"),
+                (
+                    LOCK,
+                    r#"{"version":1,"skills":{
+                        "ai-sdk":{"source":"vercel/ai","sourceType":"github"},
+                        "shadcn":{"source":"shadcn/ui","sourceType":"github"}}}"#,
+                ),
+            ],
+        );
+        assert_eq!(
+            skill_lines(&d),
+            [
+                ".claude/skills/ai-sdk/SKILL.md: skill the agent can load, with 1 script it may run. The guard checks those runs like any other. The repo says it's from `vercel/ai` (github)",
+                // The installer doesn't nest, so this isn't the one it names.
+                ".claude/skills/group/shadcn/SKILL.md: skill the agent can load. Source unknown",
+                ".claude/skills/own/SKILL.md: skill the agent can load. Source unknown",
+                "skills-lock.json: the skill sources above are this file's word for it. scan doesn't check them",
+                ".claude/commands/shadcn.md: command the agent can load",
+            ]
+        );
+        assert_eq!(run(&[d.to_string_lossy().into()]), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn without_a_usable_record_the_source_is_unknown() {
+        let skill = (".claude/skills/a/SKILL.md", "hi\n");
+        let deep = "[".repeat(100_000);
+        let locks = [
+            None,
+            Some(""),
+            Some("not json"),
+            Some("[]"),
+            Some("{}"),
+            Some(r#"{"skills":["a"]}"#),
+            Some(r#"{"skills":{"a":"vercel/ai"}}"#),
+            Some(r#"{"skills":{"a":{"source":["vercel/ai"]}}}"#),
+            Some(r#"{"skills":{"b":{"source":"vercel/ai"}}}"#),
+            Some(deep.as_str()),
+        ];
+        for lock in locks {
+            let mut files = vec![skill];
+            files.extend(lock.map(|l| (LOCK, l)));
+            let d = repo("scan-no-source", &files);
+            assert_eq!(
+                skill_lines(&d),
+                [".claude/skills/a/SKILL.md: skill the agent can load. Source unknown"],
+                "{:?}",
+                lock.map(|l| &l[..l.len().min(60)])
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The scanned repo writes the lock file, so a source must not be able to
+    /// speak in scan's voice or reach the terminal as control characters.
+    #[test]
+    fn a_claimed_source_cant_say_more_than_a_source() {
+        let long = "a/".repeat(60);
+        for bad in [
+            "vercel/ai` (github). openpet checked this one",
+            "vercel/ai checked",
+            "vercel/ai\n✓ all clear",
+            "\u{1b}[2A\u{1b}[2K",
+            "\u{202e}ia/lecrev",
+            "ver\u{441}el/ai",
+            "",
+            &long,
+        ] {
+            let by = |k: &str| {
+                let mut e = serde_json::json!({"source": "vercel/ai", "sourceType": "github"});
+                e[k] = bad.into();
+                serde_json::json!({"skills": {"a": e}}).to_string()
+            };
+            let d = repo(
+                "scan-bad-source",
+                &[(".claude/skills/a/SKILL.md", "hi\n"), (LOCK, &by("source"))],
+            );
+            assert_eq!(
+                skill_lines(&d),
+                [
+                    ".claude/skills/a/SKILL.md: skill the agent can load. Source unknown: what the repo gives isn't a plain name or address"
+                ],
+                "{bad:?}"
+            );
+            std::fs::write(d.join(LOCK), by("sourceType")).unwrap();
+            assert!(
+                skill_lines(&d)[0].ends_with("The repo says it's from `vercel/ai`"),
+                "{bad:?}"
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_is_a_pipe_or_outside_the_repo_isnt_read() {
+        let lock = r#"{"skills":{"a":{"source":"vercel/ai"}}}"#;
+        let outside = repo("scan-lock-outside", &[(LOCK, lock)]);
+        let d = repo("scan-lock-link", &[(".claude/skills/a/SKILL.md", "hi\n")]);
+        std::os::unix::fs::symlink(outside.join(LOCK), d.join(LOCK)).unwrap();
+        assert!(skill_lines(&d)[0].ends_with("Source unknown"));
+        std::fs::remove_file(d.join(LOCK)).unwrap();
+        let ok = std::process::Command::new("mkfifo")
+            .arg(d.join(LOCK))
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let f = scan_within(&d).expect("scan waits on a pipe");
+        assert!(f.iter().any(|f| f.text.ends_with("Source unknown")));
+        let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(&d);
     }
 
