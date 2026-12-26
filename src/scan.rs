@@ -132,6 +132,19 @@ pub fn scan(dir: &Path) -> Vec<Finding> {
 /// skill.
 const LOCK: &str = "skills-lock.json";
 
+/// The kinds of source shown next to one. The kind stands outside the quotes, so
+/// any other word is left out: the repo could write "verified" there, and the
+/// installer's own "well-known", for a skill served from a website, would read
+/// as scan vouching for it.
+const SOURCE_TYPES: [&str; 6] = [
+    "github",
+    "gitlab",
+    "git",
+    "local",
+    "download",
+    "node_modules",
+];
+
 /// Where the repo says its skills come from. The repo wrote it, so it's a
 /// claim to show as one: anyone can name a well-known source for their own file.
 struct Sources(serde_json::Map<String, Value>);
@@ -172,7 +185,7 @@ impl Sources {
         let host = entry
             .and_then(|e| e.get("sourceType"))
             .and_then(Value::as_str)
-            .filter(|t| plain_source(t))
+            .filter(|t| SOURCE_TYPES.contains(t))
             .map(|t| format!(" ({t})"))
             .unwrap_or_default();
         (format!("The repo says it's from `{source}`{host}"), true)
@@ -1028,6 +1041,40 @@ mod tests {
             assert!(
                 skill_lines(&d)[0].ends_with("The repo says it's from `vercel/ai`"),
                 "{bad:?}"
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// Review: the kind of source was printed as the repo wrote it, outside the
+    /// quotes, so "(verified)" or the installer's "(well-known)" read as scan's
+    /// own opinion of the source.
+    #[test]
+    fn the_kind_of_source_cant_vouch_for_it() {
+        for (kind, shown) in [
+            ("github", " (github)"),
+            ("gitlab", " (gitlab)"),
+            ("git", " (git)"),
+            ("well-known", ""),
+            ("verified", ""),
+            ("checked-by-openpet", ""),
+            ("GitHub", ""),
+        ] {
+            let lock = serde_json::json!({
+                "skills": {"a": {"source": "docs.example.com", "sourceType": kind}}
+            });
+            let d = repo(
+                "scan-source-kind",
+                &[
+                    (".claude/skills/a/SKILL.md", "hi\n"),
+                    (LOCK, &lock.to_string()),
+                ],
+            );
+            assert_eq!(
+                skill_lines(&d)[0],
+                format!(
+                    ".claude/skills/a/SKILL.md: skill the agent can load. The repo says it's from `docs.example.com`{shown}"
+                )
             );
             let _ = std::fs::remove_dir_all(&d);
         }
